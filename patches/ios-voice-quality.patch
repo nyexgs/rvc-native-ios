@@ -277,6 +277,125 @@ index dc5dc8e..000c3d6 100644
      public func callAsFunction(_ inputValues: MLXArray) -> MLXArray {
          var x = feature_extractor(inputValues)
          x = feature_projection(x)
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift
+index f851bed..62f95a8 100644
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift
+@@ -7,8 +7,7 @@ import MLXNN
+ /// This class loads pre-extracted vectors from a safetensors file and performs
+ /// k-NN search using MLX operations to find similar speaker embeddings.
+ ///
+-/// The algorithm matches Python RVC exactly:
+-/// 1. Compute cosine similarity via matmul
++/// 1. Compute squared Euclidean distances
+ /// 2. Find top-k=8 neighbors per frame
+ /// 3. Weight by inverse squared distance
+ /// 4. Blend with original features using indexRate
+@@ -94,82 +93,30 @@ public class IndexManager {
+     ///   - k: Number of neighbors (default 8, matching Python)
+     /// - Returns: Blended features with shape (1, T, 768)
+     public func search(features: MLXArray, indexRate: Float, k: Int = 8) -> MLXArray {
+-        guard let vectors = vectors else {
+-            return features  // No index loaded, return original
++        guard let vectors, count > 0, k > 0, indexRate > 0,
++              features.ndim == 3, features.shape[0] == 1, features.shape[2] == dimension else {
++            return features
+         }
+-        
+-        guard indexRate > 0 else {
+-            return features  // Index disabled, return original
++        let query = features.squeezed(axis: 0).asType(.float32)
++        let vectorsFloat = vectors.asType(.float32)
++        let vectorNorm = MLX.sum(MLX.square(vectorsFloat), axis: 1)
++        let neighborsCount = min(k, count)
++        var batches: [MLXArray] = []
++        for start in stride(from: 0, to: query.shape[0], by: 32) {
++            let frames = query[start..<min(start + 32, query.shape[0]), 0...]
++            let ranking = vectorNorm - 2 * MLX.matmul(frames, vectorsFloat.T)
++            let indices = MLX.argPartition(ranking, kth: neighborsCount - 1, axis: 1)[0..., 0..<neighborsCount]
++            let neighbors = vectorsFloat[indices]
++            let residual = frames.expandedDimensions(axis: 1) - neighbors
++            let scores = MLX.maximum(MLX.sum(MLX.square(residual), axis: 2), 1e-6)
++            let weights = MLX.square(1 / scores)
++            let normalized = weights / MLX.sum(weights, axis: 1, keepDims: true)
++            let nearest = MLX.sum(neighbors * normalized.expandedDimensions(axis: 2), axis: 1)
++            let blended = nearest * indexRate + frames * (1 - indexRate)
++            MLX.eval(blended)
++            batches.append(blended)
+         }
+-        
+-        // Input: (1, T, C) where C=768
+-        _ = features  // Keep reference to original
+-        let query = features.squeezed(axis: 0)  // (T, C)
+-        let T = query.shape[0]
+-        let C = query.shape[1]
+-        _ = vectors.shape[0]  // N - number of vectors
+-        
+-        // 1. Compute similarity scores: query @ vectors.T -> (T, N)
+-        // Using L2 distance (as FAISS does by default for Flat indices)
+-        // FAISS search returns L2 distances, not similarities
+-        // score = ||q - v||^2 = ||q||^2 + ||v||^2 - 2*q@v.T
+-        
+-        // For efficiency, compute via: D = -2*q@v.T + ||v||^2
+-        // We don't need ||q||^2 since we only need relative ordering per row
+-        let qv = MLX.matmul(query, vectors.transposed())  // (T, N)
+-        let vNormSq = MLX.sum(vectors * vectors, axis: 1, keepDims: true).transposed()  // (1, N)
+-        let distances = -2.0 * qv + vNormSq  // (T, N) - L2 squared distance
+-        
+-        // 2. Find top-k smallest distances (argpartition for efficiency)
+-        // MLX's argPartition returns indices that would partition at kth position
+-        let topkIndices = MLX.argPartition(distances, kth: k, axis: 1)[0..., 0..<k]  // (T, k)
+-        MLX.eval(topkIndices)
+-        
+-        // 3. Gather top-k distances
+-        // Need to gather distances at topkIndices positions
+-        var topkDistances = MLXArray.zeros([T, k])
+-        for t in 0..<T {
+-            for ki in 0..<k {
+-                let idx = topkIndices[t, ki].item(Int.self)
+-                topkDistances[t, ki] = distances[t, idx]
+-            }
+-        }
+-        MLX.eval(topkDistances)
+-        
+-        // Ensure distances are positive (add small epsilon to avoid division by zero)
+-        topkDistances = MLX.maximum(topkDistances, MLXArray(1e-6))
+-        
+-        // 4. Compute weights: 1 / distance^2 (inverse squared distance)
+-        // Python: weight = np.square(1 / score) where score = L2 distance
+-        // Our topkDistances is already L2 squared (||q-v||^2), so:
+-        // weight = 1 / topkDistances gives us 1/||q-v||^2 matching Python
+-        let weights = 1.0 / topkDistances  // (T, k)
+-        
+-        // Normalize weights per frame
+-        let weightSums = MLX.sum(weights, axis: 1, keepDims: true)  // (T, 1)
+-        let normalizedWeights = weights / weightSums  // (T, k)
+-        
+-        // 5. Gather neighbor vectors: (T, k, C)
+-        let neighbors = MLXArray.zeros([T, k, C])
+-        for t in 0..<T {
+-            for ki in 0..<k {
+-                let idx = topkIndices[t, ki].item(Int.self)
+-                neighbors[t, ki, 0...] = vectors[idx, 0...]
+-            }
+-        }
+-        MLX.eval(neighbors)
+-        
+-        // 6. Weighted sum of neighbors
+-        // Python: new_feats = np.sum(neighbors * weight[:,:,None], axis=1)
+-        let weightedNeighbors = neighbors * normalizedWeights.expandedDimensions(axis: 2)  // (T, k, C)
+-        let blended = MLX.sum(weightedNeighbors, axis: 1)  // (T, C)
+-        
+-        // 7. Mix with original features
+-        // Python: feats_np = index_rate * new_feats + (1 - index_rate) * feats_np
+-        let result = indexRate * blended + (1.0 - indexRate) * query
+-        
+-        // Restore batch dimension: (T, C) -> (1, T, C)
+-        return result.expandedDimensions(axis: 0)
++        return batches.isEmpty ? features : MLX.concatenated(batches, axis: 0).expandedDimensions(axis: 0)
+     }
+ }
+ 
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
 index b4ba3aa..6c4bf87 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
@@ -674,7 +793,7 @@ index 0000000..38e24fa
 +    }
 +}
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
-index a097f9b..95af212 100644
+index a097f9b..9c2febe 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 @@ -1,5 +1,6 @@
@@ -806,7 +925,7 @@ index a097f9b..95af212 100644
              self.synthesizer?.update(parameters: ModuleParameters.unflattened(synthParams))
              self.synthesizer?.train(false)  // CRITICAL: Set to eval mode (disables Dropout, uses BatchNorm running stats)
              log("RVCInference: Successfully loaded Synthesizer with \(synthParams.count) weight keys")
-@@ -610,203 +577,146 @@ import MLXNN
+@@ -610,220 +577,161 @@ import MLXNN
              indexRate: Float = 0.75,       // Feature retrieval blend
              volumeEnvelope: Float = 1.0
          ) async {
@@ -911,8 +1030,7 @@ index a097f9b..95af212 100644
                  } else {
 -                    // Fallback if output is too short
 -                    finalOutput = outputPadded.squeezed(axes: [0, 2])
-+                    try FileManager.default.moveItem(at: temporaryWAV, to: outputURL)
-                 }
+-                }
 -                
 -                MLX.eval(finalOutput)
 -
@@ -920,7 +1038,8 @@ index a097f9b..95af212 100644
 -                if volumeEnvelope != 1.0 {
 -                    finalOutput = finalOutput * volumeEnvelope
 -                    MLX.eval(finalOutput)
--                }
++                    try FileManager.default.moveItem(at: temporaryWAV, to: outputURL)
+                 }
 -
 -                let outputSampleRate: Double = Double(self.modelSampleRate)
 -
@@ -1120,7 +1239,35 @@ index a097f9b..95af212 100644
              MLX.Memory.clearCache()  // MEMORY FIX: Clear after F0 estimation
              
              // 3. Upsample Hubert Features to match F0 (100fps)
-@@ -849,7 +759,7 @@ import MLXNN
+-            let N = hubertFeatures.shape[0]
+-            let L = hubertFeatures.shape[1]
+-            let C = hubertFeatures.shape[2]
+-            
+-            // Simple repeat upsampling: [1, L, 768] -> [1, L, 2, 768] -> [1, L*2, 768]
+-            let expanded = hubertFeatures.expandedDimensions(axis: 2)
+-            let broadcasted = MLX.broadcast(expanded, to: [N, L, 2, C])
+-            var phone = broadcasted.reshaped([N, L * 2, C])
+-            log("DEBUG: Upsampled phone shape: \(phone.shape)")
++            func repeatFrames(_ features: MLXArray) -> MLXArray {
++                let (batch, frames, channels) = (features.shape[0], features.shape[1], features.shape[2])
++                let expanded = features.expandedDimensions(axis: 2)
++                return MLX.broadcast(expanded, to: [batch, frames, 2, channels])
++                    .reshaped([batch, frames * 2, channels])
++            }
+ 
+-            // 3b. Apply index retrieval if loaded (speaker embedding blending)
+-            if let indexManager = indexManager, indexRate > 0 {
+-                phone = indexManager.search(features: phone, indexRate: indexRate)
+-                log("DEBUG: Applied index retrieval with rate=\(indexRate)")
++            let originalFeatures = repeatFrames(hubertFeatures)
++            var phone = originalFeatures
++            let usesIndex = indexManager?.isLoaded == true && indexRate > 0
++            if let indexManager, usesIndex {
++                phone = repeatFrames(indexManager.search(features: hubertFeatures, indexRate: indexRate))
+             }
+ 
+             // 4. Coarse Pitch calculation (Hz -> Bucket 1-255)
+@@ -849,7 +757,7 @@ import MLXNN
              pitch = MLX.where(f0Hz .<= f0_min, MLXArray(1.0), pitch) 
              pitch = MLX.maximum(pitch, 1.0)
              pitch = MLX.minimum(pitch, 255.0)
@@ -1129,7 +1276,14 @@ index a097f9b..95af212 100644
              
              // 5. Sync lengths
              let p_len_val = min(phone.shape[1], f0Hz.shape[1])
-@@ -861,32 +771,6 @@ import MLXNN
+@@ -858,35 +766,13 @@ import MLXNN
+             }
+             phone = phone[0..., 0..<p_len_val, 0...]
+             let nsff0 = f0Hz[0..., 0..<p_len_val].expandedDimensions(axis: 2)
++            if usesIndex {
++                let protect = MLX.where(nsff0 .> 0, MLXArray(1.0), MLXArray(0.33))
++                phone = phone * protect + originalFeatures[0..., 0..<p_len_val, 0...] * (1 - protect)
++            }
              let pitchFinal = pitchBuckets[0..., 0..<p_len_val]
              let phoneLengths = MLXArray([Int32(p_len_val)])
              
@@ -1162,7 +1316,7 @@ index a097f9b..95af212 100644
              // 6. Synthesizer Inference
              guard let synthesizer = synthesizer else {
                  throw NSError(domain: "RVCInference", code: 1, userInfo: [NSLocalizedDescriptionKey: "Synthesizer missing"])
-@@ -1000,45 +884,4 @@ import MLXNN
+@@ -1000,45 +886,4 @@ import MLXNN
              return MLXArray(resultFloat)
          }
          
@@ -1308,10 +1462,10 @@ index 6c4feb5..5c51dd1 100644
          // Flow reverse pass
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 new file mode 100644
-index 0000000..5cdc87b
+index 0000000..b5dd20b
 --- /dev/null
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,175 @@
 +import AVFoundation
 +import Foundation
 +import MLX
@@ -1462,6 +1616,27 @@ index 0000000..5cdc87b
 +            let expected = 10 * pow(Float(2), (1997.3794 + 179.8 * 20) / 1200)
 +            XCTAssertEqual(pitch.asArray(Float.self)[0], expected, accuracy: 0.001)
 +            XCTAssertEqual(pitch.asArray(Float.self)[1], 0)
++        }
++    }
++
++
++    func testIndexBlendsWithSquaredL2WeightsAndSupportsSmallIndexes() throws {
++        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".safetensors")
++        defer { try? FileManager.default.removeItem(at: url) }
++        try Device.withDefaultDevice(.cpu) {
++            try MLX.save(arrays: ["vectors": MLXArray([Float(5), 8, 11], [3, 1])], url: url)
++            let index = IndexManager()
++            try index.load(url: url)
++            let query = MLXArray([Float(7)], [1, 1, 1])
++            let values = try MLX.withError {
++                let result = index.search(features: query, indexRate: 1)
++                MLX.eval(result)
++                return result.asArray(Float.self)
++            }
++            let farWeight: Float = 1.0 / 256
++            let middleWeight: Float = 1.0 / 16
++            let expected = (5 * middleWeight + 8 + 11 * farWeight) / (middleWeight + 1 + farWeight)
++            XCTAssertEqual(values[0], expected, accuracy: 1e-5)
 +        }
 +    }
 +
