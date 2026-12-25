@@ -3,7 +3,7 @@ name: RVCNative iOS build
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/ios-build.yml']
+    paths: ['.github/workflows/ios-build.yml', 'patches/ios-inference-and-model-tools.patch']
   workflow_dispatch:
     inputs:
       publish_internal:
@@ -19,6 +19,9 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 35
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify the iOS 27 SDK
         shell: bash
         run: |
@@ -42,6 +45,8 @@ jobs:
           git -C upstream remote add origin https://github.com/Acelogic/Retrieval-based-Voice-Conversion-MLX.git
           git -C upstream fetch --depth 1 origin eec7791a59eb09d0f56f1189df55e9852848e692
           git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream apply --check "$GITHUB_WORKSPACE/patches/ios-inference-and-model-tools.patch"
+          git -C upstream apply "$GITHUB_WORKSPACE/patches/ios-inference-and-model-tools.patch"
           mlx_path=Demos/iOS/RVCNative/Vendor/mlx-swift
           mlx_revision=$(git -C upstream rev-parse "HEAD:$mlx_path")
           git clone --recurse-submodules https://github.com/ml-explore/mlx-swift.git upstream/$mlx_path
@@ -94,6 +99,10 @@ jobs:
                   )
               icon.save(icon_path)
           PY
+      - name: Test upsample and model merge on Apple Silicon
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_internal }}
+        working-directory: upstream/Demos/iOS/RVCNative/RVCNativePackage
+        run: swift test --filter ConversionRegressionTests
       - name: Build the iOS device target without signing
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_internal }}
         working-directory: upstream/Demos/iOS/RVCNative
