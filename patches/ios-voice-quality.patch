@@ -1,8 +1,8 @@
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-index e5a4b34..0ebe2ab 100644
+index e5a4b34..78cafe5 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-@@ -7,66 +7,83 @@ import MLXNN
+@@ -7,66 +7,112 @@ import MLXNN
  final class AudioProcessor: @unchecked Sendable {
      static let shared = AudioProcessor()
      
@@ -13,6 +13,7 @@ index e5a4b34..0ebe2ab 100644
 +        let file: AVAudioFile
 +        let buffer: AVAudioPCMBuffer
 +        var error: Error?
++        private var reachedEnd = false
 +
 +        init(file: AVAudioFile) throws {
 +            self.file = file
@@ -23,10 +24,16 @@ index e5a4b34..0ebe2ab 100644
 +        }
 +
 +        func read(packets: AVAudioPacketCount) -> AVAudioPCMBuffer? {
-+            guard error == nil, file.framePosition < file.length else { return nil }
++            guard error == nil, !reachedEnd else { return nil }
++            buffer.frameLength = 0
 +            do {
 +                try file.read(into: buffer, frameCount: min(buffer.frameCapacity, max(1, packets)))
-+                return buffer.frameLength > 0 ? buffer : nil
++                reachedEnd = buffer.frameLength == 0
++                return reachedEnd ? nil : buffer
++            } catch let error as NSError where error.domain == NSOSStatusErrorDomain
++                && error.code == Int(kAudioFileEndOfFileError) {
++                reachedEnd = true
++                return nil
 +            } catch {
 +                self.error = error
 +                return nil
@@ -45,7 +52,8 @@ index e5a4b34..0ebe2ab 100644
 -        
 -        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameLength) else {
 -            throw NSError(domain: "AudioProcessor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Buffer allocation failed"])
-+        if format.sampleRate == 16000, format.channelCount == 1 {
++        let alreadyMono = format.sampleRate == 16000 && format.channelCount == 1
++        if alreadyMono && file.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM {
 +            return file
          }
 -        
@@ -62,38 +70,56 @@ index e5a4b34..0ebe2ab 100644
 -                for i in 0..<frames {
 -                    audioSamples[i] += data[i]
 +        let input = try FileInput(file: file)
-+        guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
-+              let converter = AVAudioConverter(from: format, to: mono),
-+              let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 8192) else {
-+            throw MLXError.caught("오디오를 16 kHz 모노로 변환할 수 없어요.")
++        guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000,
++                                       channels: 1, interleaved: false) else {
++            throw MLXError.caught("16 kHz 모노 오디오 형식을 만들 수 없어요.")
 +        }
 +
 +        do {
 +            let scratch = try AVAudioFile(forWriting: scratchURL, settings: mono.settings,
 +                                          commonFormat: .pcmFormatFloat32, interleaved: false)
-+            while true {
-+                try Task.checkCancellation()
-+                var error: NSError?
-+                let status = converter.convert(to: output, error: &error) { packets, flag in
-+                    let buffer = input.read(packets: packets)
-+                    flag.pointee = buffer == nil ? .endOfStream : .haveData
-+                    return buffer
++            if alreadyMono {
++                // Decode compressed input sequentially before the chunk planner seeks through it.
++                while let decoded = input.read(packets: input.buffer.frameCapacity) {
++                    try Task.checkCancellation()
++                    try scratch.write(from: decoded)
                  }
--            }
++                if let error = input.error { throw error }
++            } else {
++                try resample(input, to: scratch, format: mono)
+             }
 -            
 -            // Average if multiple channels
 -            if channels > 1 {
 -                let scale = 1.0 / Float(channels)
 -                for i in 0..<frames {
 -                    audioSamples[i] *= scale
-+                if let error { throw error }
-+                if let error = input.error { throw error }
-+                if status == .error { throw MLXError.caught("오디오를 읽는 중 오류가 발생했어요.") }
-+                if output.frameLength > 0 { try scratch.write(from: output) }
-+                if status == .endOfStream { break }
-+                if output.frameLength == 0, status == .inputRanDry {
-+                    throw MLXError.caught("오디오를 끝까지 읽을 수 없어요.")
-                 }
+-                }
++        }
++        return try AVAudioFile(forReading: scratchURL)
++    }
++
++    private func resample(_ input: FileInput, to scratch: AVAudioFile, format: AVAudioFormat) throws {
++        guard let converter = AVAudioConverter(from: input.file.processingFormat, to: format),
++              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else {
++            throw MLXError.caught("오디오를 16 kHz 모노로 변환할 수 없어요.")
++        }
++        while true {
++            try Task.checkCancellation()
++            output.frameLength = 0
++            var error: NSError?
++            let status = converter.convert(to: output, error: &error) { packets, flag in
++                let buffer = input.read(packets: packets)
++                flag.pointee = buffer == nil ? .endOfStream : .haveData
++                return buffer
++            }
++            if let error { throw error }
++            if let error = input.error { throw error }
++            if status == .error { throw MLXError.caught("오디오를 읽는 중 오류가 발생했어요.") }
++            if output.frameLength > 0 { try scratch.write(from: output) }
++            if status == .endOfStream { return }
++            if output.frameLength == 0, status == .inputRanDry {
++                throw MLXError.caught("오디오를 끝까지 읽을 수 없어요.")
              }
          }
 -        
@@ -103,24 +129,27 @@ index e5a4b34..0ebe2ab 100644
 -            // For robust resale, we should use vDSP_desamp or AVAudioConverter
 -            // Using AVAudioConverter here for quality
 -            audioSamples = try resample(buffer: buffer, from: file.fileFormat.sampleRate, to: targetSampleRate)
-+        return try AVAudioFile(forReading: scratchURL)
 +    }
 +
 +    func readMono(_ file: AVAudioFile, range: Range<Int>) throws -> [Float] {
-+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
-+                                            frameCapacity: AVAudioFrameCount(range.count)) else {
-+            throw MLXError.caught("오디오 구간을 읽을 수 없어요.")
++        let input = try FileInput(file: file)
++        file.framePosition = AVAudioFramePosition(range.lowerBound)
++        var samples: [Float] = []
++        samples.reserveCapacity(range.count)
++        while samples.count < range.count {
++            let requested = AVAudioFrameCount(range.count - samples.count)
++            guard let buffer = input.read(packets: requested),
++                  let channel = buffer.floatChannelData?[0] else {
++                if let error = input.error { throw error }
++                throw MLXError.caught("오디오가 구간 끝에 도달하기 전에 끝났어요.")
++            }
++            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
          }
 -        
 -        // Create MLXArray
 -        let mlxArray = MLXArray(audioSamples)
 -        return (mlxArray, targetSampleRate)
-+        file.framePosition = AVAudioFramePosition(range.lowerBound)
-+        try file.read(into: buffer, frameCount: buffer.frameCapacity)
-+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength == buffer.frameCapacity else {
-+            throw MLXError.caught("오디오 구간의 길이가 예상과 달라요.")
-+        }
-+        return Array(UnsafeBufferPointer(start: channel, count: range.count))
++        return samples
      }
 -    
 -    // Save MLXArray to WAV
@@ -137,7 +166,7 @@ index e5a4b34..0ebe2ab 100644
              AVFormatIDKey: kAudioFormatLinearPCM,
              AVSampleRateKey: sampleRate,
              AVNumberOfChannelsKey: 1,
-@@ -75,63 +92,23 @@ final class AudioProcessor: @unchecked Sendable {
+@@ -75,63 +121,23 @@ final class AudioProcessor: @unchecked Sendable {
              AVLinearPCMIsBigEndianKey: false,
              AVLinearPCMIsNonInterleaved: false
          ]
@@ -1468,10 +1497,10 @@ index 1323967..4f374f1 100644
          // Flow reverse pass
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 new file mode 100644
-index 0000000..b5dd20b
+index 0000000..24412e6
 --- /dev/null
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,210 @@
 +import AVFoundation
 +import Foundation
 +import MLX
@@ -1597,6 +1626,41 @@ index 0000000..b5dd20b
 +        XCTAssertEqual(Double(mono.length), 32_000, accuracy: 2)
 +        let values = try processor.readMono(mono, range: 16_000..<16_160)
 +        XCTAssertGreaterThan(values.map(abs).max() ?? 0, 0.1)
++    }
++
++    func testCompressedMonoIsDecodedBeforeReadingOverlappingChunks() throws {
++        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: folder) }
++
++        let original = folder.appendingPathComponent("mono.m4a")
++        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
++        do {
++            let file = try AVAudioFile(forWriting: original, settings: [
++                AVFormatIDKey: kAudioFormatMPEG4AAC,
++                AVSampleRateKey: 16_000,
++                AVNumberOfChannelsKey: 1,
++                AVEncoderBitRateKey: 32_000
++            ], commonFormat: .pcmFormatFloat32, interleaved: false)
++            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 17_131))
++            let channel = try XCTUnwrap(buffer.floatChannelData?[0])
++            buffer.frameLength = buffer.frameCapacity
++            for index in 0..<Int(buffer.frameLength) {
++                channel[index] = Float(sin(2 * Double.pi * 275 * Double(index) / 16_000)) * 0.2
++            }
++            try file.write(from: buffer)
++            try file.write(from: buffer)
++        }
++        let processor = AudioProcessor.shared
++        let mono = try processor.prepareMonoInput(url: original, scratchURL: folder.appendingPathComponent("decoded.caf"))
++        XCTAssertEqual(mono.fileFormat.streamDescription.pointee.mFormatID, kAudioFormatLinearPCM)
++        let end = Int(mono.length)
++        XCTAssertGreaterThan(end, 30_000)
++        let tail = try processor.readMono(mono, range: (end - 10_001)..<end)
++        let overlap = try processor.readMono(mono, range: (end - 5_000)..<(end - 400))
++        XCTAssertEqual(tail.count, 10_001)
++        XCTAssertEqual(Array(tail[5_001..<9_601]), overlap)
++        XCTAssertGreaterThan(overlap.map(abs).max() ?? 0, 0.1)
 +    }
 +
 +    func testRMVPEUsesLearnedEdgeTapsAndDecodesPitchBins() throws {
