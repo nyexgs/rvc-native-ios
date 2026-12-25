@@ -1,5 +1,5 @@
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-index e5a4b34..c80bffd 100644
+index 38228a4..9bdcd9f 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
 @@ -114,15 +114,28 @@ final class AudioProcessor: @unchecked Sendable {
@@ -40,7 +40,7 @@ index e5a4b34..c80bffd 100644
          
          converter.convert(to: targetBuffer, error: &error, withInputFrom: inputBlock)
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
-index 5da438c..7ac124c 100644
+index dc5dc8e..000c3d6 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
 @@ -361,6 +361,58 @@ public class HubertModel: Module {
@@ -103,7 +103,7 @@ index 5da438c..7ac124c 100644
          var x = feature_extractor(inputValues)
          x = feature_projection(x)
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
-index 9235536..a2e88d0 100644
+index a097f9b..9591c00 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 @@ -90,61 +90,11 @@ import MLXNN
@@ -173,7 +173,54 @@ index 9235536..a2e88d0 100644
              // 2. Load Synthesizer (TextEncoder + Flow + Generator)
              log("RVCInference: Loading Synthesizer from \(modelURL.lastPathComponent)")
              let modelWeights: [String: MLXArray]
-@@ -697,6 +647,19 @@ import MLXNN
+@@ -234,6 +184,11 @@ import MLXNN
+             }
+             log("RVCInference: Final architecture - upsampleRates=\(detectedUpsRates), kernelSizes=\(detectedKernelSizes), sampleRate=\(detectedSR)")
+ 
++            guard let speakerShape = modelWeights["emb_g.weight"]?.shape,
++                  speakerShape.count == 2, speakerShape[0] > 0, speakerShape[1] == 256 else {
++                throw MLXError.caught("The model is missing a supported speaker embedding.")
++            }
++
+             // Initialize Synthesizer with architecture from config
+             self.synthesizer = Synthesizer(
+                 interChannels: 192,
+@@ -244,7 +199,7 @@ import MLXNN
+                 kernelSize: 3,
+                 pDropout: 0.0,
+                 embeddingDim: 768,
+-                speakerEmbedDim: 256,
++                speakerEmbedDim: speakerShape[0],
+                 ginChannels: 256,
+                 useF0: true,
+                 upsampleRates: detectedUpsRates,
+@@ -265,7 +220,8 @@ import MLXNN
+             // Helper: Check if a key needs .conv inserted (for Conv1d wrapper classes)
+             func needsConvInsertion(_ key: String) -> Bool {
+                 // Generator Conv1d wrappers (NOT ConvTranspose1d - now using native)
+-                if key.hasPrefix("dec.conv_pre.") || key.hasPrefix("dec.conv_post.") { return true }
++                if key.hasPrefix("dec.conv_pre.") || key.hasPrefix("dec.conv_post.")
++                    || key.hasPrefix("dec.cond.") { return true }
+                 // dec.up_* uses native ConvTransposed1d, no .conv wrapper
+                 if key.contains("dec.noise_conv_") { return true }
+                 if key.contains("dec.resblock_") && (key.contains(".c1_") || key.contains(".c2_")) { return true }
+@@ -445,6 +401,15 @@ import MLXNN
+                 log("DEBUG: synthParams[dec.m_source.l_linear.bias] NOT FOUND - NSF will use init bias!")
+             }
+ 
++            if let synthesizer {
++                let expected = synthesizer.parameters().flattened()
++                for (key, parameter) in expected where key.hasPrefix("dec.cond.conv.") || key.contains(".emb_rel_") {
++                    if key.contains(".emb_rel_") && synthParams[key] == nil { continue }
++                    guard synthParams[key]?.shape == parameter.shape else {
++                        throw MLXError.caught("The model has incompatible weights for \(key).")
++                    }
++                }
++            }
+             self.synthesizer?.update(parameters: ModuleParameters.unflattened(synthParams))
+             self.synthesizer?.train(false)  // CRITICAL: Set to eval mode (disables Dropout, uses BatchNorm running stats)
+             log("RVCInference: Successfully loaded Synthesizer with \(synthParams.count) weight keys")
+@@ -697,6 +662,19 @@ import MLXNN
              }
          }
          
@@ -193,7 +240,7 @@ index 9235536..a2e88d0 100644
          private func inferChunk(
              chunk: MLXArray,
              pitchShift: Int,
-@@ -719,8 +682,13 @@ import MLXNN
+@@ -719,8 +697,13 @@ import MLXNN
              guard let hubertModel = hubertModel else {
                  throw NSError(domain: "RVCInference", code: 1, userInfo: [NSLocalizedDescriptionKey: "Hubert model missing"])
              }
@@ -209,7 +256,7 @@ index 9235536..a2e88d0 100644
              MLX.Memory.clearCache()  // MEMORY FIX: Clear after HuBERT
              log("DEBUG: HuBERT output shape: \(hubertFeatures.shape)")
              
-@@ -733,78 +701,23 @@ import MLXNN
+@@ -733,78 +716,23 @@ import MLXNN
  
              // 2. F0 Estimation (16kHz -> 100fps)
              // Dispatch to appropriate F0 method
@@ -220,10 +267,7 @@ index 9235536..a2e88d0 100644
 -                if let crepe = crepe {
 -                    f0 = crepe.getF0(audio: chunk, f0Min: 50.0, f0Max: 1100.0, threshold: 0.1)
 -                    log("DEBUG: CREPE F0 shape: \(f0.shape)")
-+            case "crepe", "crepe-full", "crepe-tiny":
-+                if let crepe {
-+                    f0 = crepe.getF0(audio: chunk, f0Min: 50, f0Max: 1100, threshold: 0.1)
-                 } else {
+-                } else {
 -                    // Fallback to RMVPE if CREPE not loaded
 -                    log("WARN: CREPE not loaded, falling back to RMVPE")
 -                    if let rmvpe = rmvpe {
@@ -247,18 +291,21 @@ index 9235536..a2e88d0 100644
 -                        let frames = hubertFeatures.shape[1] * 2
 -                        f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
 -                    }
-+                    log("CREPE weights unavailable; using RMVPE or DIO.")
-+                    f0 = estimateRMVPEOrDIO(chunk)
-                 }
+-                }
 -
 -            case "rmvpe":
 -                if let rmvpe = rmvpe {
 -                    f0 = rmvpe.infer(audio: chunk, thred: 0.03)
--                } else {
++            case "crepe", "crepe-full", "crepe-tiny":
++                if let crepe {
++                    f0 = crepe.getF0(audio: chunk, f0Min: 50, f0Max: 1100, threshold: 0.1)
+                 } else {
 -                    log("WARN: RMVPE not loaded, using fallback F0")
 -                    let frames = hubertFeatures.shape[1] * 2
 -                    f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
--                }
++                    log("CREPE weights unavailable; using RMVPE or DIO.")
++                    f0 = estimateRMVPEOrDIO(chunk)
+                 }
 -
              case "dio":
 -                // Initialize DSP extractor if needed
@@ -298,7 +345,7 @@ index 9235536..a2e88d0 100644
              }
              MLX.eval(f0)
              MLX.Memory.clearCache()  // MEMORY FIX: Clear after F0 estimation
-@@ -849,7 +762,7 @@ import MLXNN
+@@ -849,7 +777,7 @@ import MLXNN
              pitch = MLX.where(f0Hz .<= f0_min, MLXArray(1.0), pitch) 
              pitch = MLX.maximum(pitch, 1.0)
              pitch = MLX.minimum(pitch, 255.0)
@@ -307,14 +354,113 @@ index 9235536..a2e88d0 100644
              
              // 5. Sync lengths
              let p_len_val = min(phone.shape[1], f0Hz.shape[1])
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
+index c1bcbf1..50a401c 100644
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
+@@ -344,7 +344,7 @@ class Generator: Module {
+         let n3 = calcNoiseParams(3)
+         self.noise_conv_3 = Conv1d(1, channels[3], kernelSize: n3.kernel, stride: n3.stride, padding: n3.padding)
+ 
+-        self.conv_post = Conv1d(channels[3], 1, kernelSize: 7, stride: 1, padding: 3)
++        self.conv_post = Conv1d(channels[3], 1, kernelSize: 7, stride: 1, padding: 3, bias: false)
+ 
+         super.init()
+     }
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
+index 6c4feb5..5c51dd1 100644
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
+@@ -40,6 +40,8 @@ class MultiHeadAttention: Module {
+     let nHeads: Int
+     let kChannels: Int
+     let windowSize: Int?
++    let emb_rel_k: MLXArray?
++    let emb_rel_v: MLXArray?
+     
+     let conv_q: MLXNN.Conv1d
+     let conv_k: MLXNN.Conv1d
+@@ -53,6 +55,9 @@ class MultiHeadAttention: Module {
+         self.nHeads = nHeads
+         self.kChannels = channels / nHeads
+         self.windowSize = windowSize
++        let relativeShape = windowSize.map { [1, 2 * $0 + 1, channels / nHeads] }
++        self.emb_rel_k = relativeShape.map { MLXArray.zeros($0) }
++        self.emb_rel_v = relativeShape.map { MLXArray.zeros($0) }
+         
+         self.conv_q = MLXNN.Conv1d(inputChannels: channels, outputChannels: channels, kernelSize: 1)
+         self.conv_k = MLXNN.Conv1d(inputChannels: channels, outputChannels: channels, kernelSize: 1)
+@@ -76,20 +81,43 @@ class MultiHeadAttention: Module {
+         let t_t = query.shape[1]
+         
+         // Reshape for multi-head: (B, T, C) -> (B, T, Heads, HeadDim) -> (B, Heads, T, HeadDim)
+-        var q = query.reshaped([b, t_t, nHeads, kChannels]).transposed(0, 2, 1, 3)
+-        var k = key.reshaped([b, t_s, nHeads, kChannels]).transposed(0, 2, 1, 3)
+-        var v = value.reshaped([b, t_s, nHeads, kChannels]).transposed(0, 2, 1, 3)
+-        
+-        // Scaled dot-product attention
+-        var scores = MLX.matmul(q / sqrt(Float(kChannels)), k.transposed(0, 1, 3, 2))
+-        
++        let q = query.reshaped([b, t_t, nHeads, kChannels]).transposed(0, 2, 1, 3)
++            / sqrt(Float(kChannels))
++        let k = key.reshaped([b, t_s, nHeads, kChannels]).transposed(0, 2, 1, 3)
++        let v = value.reshaped([b, t_s, nHeads, kChannels]).transposed(0, 2, 1, 3)
++        var scores = MLX.matmul(q, k.transposed(0, 1, 3, 2))
++
++        if let windowSize, let emb_rel_k, t_s == t_t {
++            // A learned offset is indexed by key position minus query position.
++            let positions = MLXArray(0..<t_s).asType(Int32.self)
++            let offsets = positions.reshaped([1, 1, 1, t_s])
++                - positions.reshaped([1, 1, t_t, 1]) + windowSize
++            let valid = MLX.logicalAnd(offsets .>= 0, offsets .<= 2 * windowSize)
++            let indices = MLX.where(valid, offsets, MLXArray(Int32(0)))
++            let relativeScores = MLX.matmul(q, emb_rel_k.expandedDimensions(axis: 0).transposed(0, 1, 3, 2))
++            let gathered = MLX.takeAlong(relativeScores, indices, axis: -1)
++            scores = scores + MLX.where(valid, gathered, MLXArray(0).asType(gathered.dtype))
++        }
++
+         if let mask = mask {
+             scores = MLX.where(mask .== 0, MLXArray(-1e4), scores)
+         }
+-        
++
+         let pAttn = drop(softmax(scores, axis: -1))
+         var output = MLX.matmul(pAttn, v)
+-        
++
++        if let windowSize, let emb_rel_v, t_s == t_t {
++            let positions = MLXArray(0..<t_t).asType(Int32.self).reshaped([1, 1, t_t, 1])
++            let offsets = MLXArray(-windowSize...windowSize).asType(Int32.self)
++                .reshaped([1, 1, 1, 2 * windowSize + 1])
++            let targets = positions + offsets
++            let valid = MLX.logicalAnd(targets .>= 0, targets .< t_s)
++            let indices = MLX.where(valid, targets, MLXArray(Int32(0)))
++            let gathered = MLX.takeAlong(pAttn, indices, axis: -1)
++            let relativeWeights = MLX.where(valid, gathered, MLXArray(0).asType(gathered.dtype))
++            output = output + MLX.matmul(relativeWeights, emb_rel_v.expandedDimensions(axis: 0))
++        }
++
+         // Reshape back to (B, T_t, C)
+         output = output.transposed(0, 2, 1, 3).reshaped([b, t_t, -1])
+         return (output, pAttn)
+@@ -511,7 +539,7 @@ public class Synthesizer: Module {
+         // Sample from encoded distribution
+         // CRITICAL: xMask is already (B, 1, T) from TextEncoder - don't expand it!
+         // Broadcasts: (B, C, T) * (B, 1, T) = (B, C, T)
+-        let z_p = (m_p + exp(logs_p) * MLXRandom.normal(m_p.shape).asType(m_p.dtype) * 0.0) * xMask
++        let z_p = (m_p + exp(logs_p) * MLXRandom.normal(m_p.shape).asType(m_p.dtype) * 0.66666) * xMask
+         print("DEBUG: z_p shape: \(z_p.shape), stats: min \(z_p.min().item(Float.self)), max \(z_p.max().item(Float.self))")
+ 
+         // Flow reverse pass
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 new file mode 100644
-index 0000000..fc275c4
+index 0000000..5609cee
 --- /dev/null
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,65 @@
 +import Foundation
 +import MLX
++import MLXNN
 +import XCTest
 +@testable import RVCNativeFeature
 +
@@ -350,4 +496,30 @@ index 0000000..fc275c4
 +            XCTAssertEqual(values, second.asArray(Float.self))
 +        }
 +    }
++
++    func testRelativeAttentionUsesLearnedKeysAndValuesAtSequenceBoundaries() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let model = MultiHeadAttention(channels: 1, outChannels: 1, nHeads: 1, windowSize: 1)
++            model.update(parameters: ModuleParameters.unflattened([
++                "emb_rel_k": MLXArray([Float(-1), 0, 1], [1, 3, 1]),
++                "emb_rel_v": MLXArray([Float(2), 3, 5], [1, 3, 1]),
++            ]))
++            let query = MLXArray.ones([1, 3, 1])
++            let zero = MLXArray.zeros([1, 3, 1])
++            let (output, weights) = try MLX.withError {
++                let (output, weights) = model.attention(query: query, key: zero, value: zero, mask: nil)
++                MLX.eval(output, weights)
++                return (output, weights)
++            }
++
++            let e = exp(Float(1))
++            let values = output.asArray(Float.self)
++            XCTAssertEqual(output.shape, [1, 3, 1])
++            XCTAssertEqual(values[0], (3 + 5 * e) / (2 + e), accuracy: 1e-5)
++            XCTAssertEqual(values[1], (2 / e + 3 + 5 * e) / (1 / e + 1 + e), accuracy: 1e-5)
++            XCTAssertEqual(values[2], (2 / e + 3) / (1 / e + 2), accuracy: 1e-5)
++            XCTAssertEqual(weights.asArray(Float.self)[2], 1 / (2 + e), accuracy: 1e-5)
++        }
++    }
++
 +}
