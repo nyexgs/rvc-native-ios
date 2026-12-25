@@ -49,6 +49,78 @@ jobs:
           git -C upstream apply "$GITHUB_WORKSPACE/patches/ios-inference-and-model-tools.patch"
           git -C upstream apply --check "$GITHUB_WORKSPACE/patches/ios-voice-quality.patch"
           git -C upstream apply "$GITHUB_WORKSPACE/patches/ios-voice-quality.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path("upstream/Demos/iOS/RVCNative")
+          proj=root/"RVCNative.xcodeproj/project.pbxproj"
+          import re
+          proj.write_text(re.sub(r'MARKETING_VERSION = [^;]+;', 'MARKETING_VERSION = 1.1;',proj.read_text()))
+          app=root/"RVCNative"
+          p=app/"ContentView.swift"
+          s=p.read_text()
+          s=s.replace('var featureRatio: Double = 0.75','var featureRatio: Double = 0\n    @State private var chosenIndex: URL?\n    @State private var pickIndex = false\n    @State private var indexError = ""')
+          i=s.index('// Search for matching index')
+          j=s.index('Task {',i)
+          s=s[:i]+'chosenIndex = nil\n        featureRatio = 0\n        isModelLoaded = false\n        '+s[j:]
+          i=s.index('// Load index file if found')
+          s=s[:i]+'inferenceEngine.unloadIndex()\n                '+s[s.index('await MainActor.run',i):]
+          s=s.replace('GalleryTabView(','''VStack(spacing: 8) {
+                      GalleryTabView(''',1)
+          i=s.index('\n    }',s.index('GalleryTabView('))
+          s=s[:i]+'''
+                      VStack(alignment: .leading) {
+                          HStack {
+                              Text("인덱스").bold()
+                              Spacer()
+                              Button("파일 추가") { pickIndex = true }
+                          }
+                          if let url = chosenIndex {
+                              Button {
+                                  inferenceEngine.unloadIndex()
+                                  chosenIndex = nil
+                                  featureRatio = 0
+                              } label: {
+                                  Label(url.lastPathComponent, systemImage: "checkmark.circle.fill").lineLimit(1)
+                              }
+                          } else {
+                              Text(isModelLoaded ? "선택 안 함" : "먼저 모델을 선택해 주세요").foregroundStyle(.secondary)
+                          }
+                          if !indexError.isEmpty { Text(indexError).font(.caption).foregroundStyle(.red) }
+                      }
+                      .padding().disabled(!isModelLoaded || isConverting)
+                      .fileImporter(isPresented: $pickIndex, allowedContentTypes: [.data]) { result in
+                          do {
+                              let url = try result.get()
+                              guard isModelLoaded, !isConverting else { return }
+                              let access = url.startAccessingSecurityScopedResource()
+                              defer { if access { url.stopAccessingSecurityScopedResource() } }
+                              guard ["index","safetensors"].contains(url.pathExtension.lowercased()) else {
+                                  indexError = "인덱스 파일을 선택해 주세요."
+                                  return
+                              }
+                              inferenceEngine.unloadIndex()
+                              chosenIndex = nil
+                              featureRatio = 0
+                              try inferenceEngine.loadIndex(url: url)
+                              chosenIndex = url
+                              featureRatio = 0.75
+                              indexError = ""
+                          } catch { indexError = "인덱스를 불러오지 못했어요. 파일 형식을 확인해 주세요." }
+                      }
+                  }'''+s[i:]
+          s=s.replace('LabTabView(', 'LabTabView(hasIndex: chosenIndex != nil,',1).replace('indexRate: Float(featureRatio)','indexRate: chosenIndex == nil ? 0 : Float(featureRatio)')
+          p.write_text('import UniformTypeIdentifiers\n'+s)
+          p=app/'Views/Tabs/LabTabView.swift'
+          s=p.read_text().replace('struct LabTabView: View {','struct LabTabView: View {\n    let hasIndex: Bool').replace('Slider(value: $featureRatio, in: 0.0...1.0, step: 0.01)','Slider(value: $featureRatio, in: 0.0...1.0, step: 0.01).disabled(!hasIndex || isConverting)').replace('String(format: "%.2f", featureRatio)','String(format: "%.0f%%", featureRatio * 100)')
+          p.write_text(s)
+          labels=dict(zip("Gallery|Lab|Results|System|Cancel|Clear All|Delete|OK|Audio Lab|Convert your voice|Volume Envelope (Reduce Noise)|Pitch Extraction|Pitch Shift|Feature Retrieval|Advanced Settings|Recording...|Stop Recording|Recording Complete!|Record Audio|Model Gallery|Select a voice model|Available Models|Import New|Settings|Convert|Done|Save|Share|History|Model Merge".split("|"),"모델|음성 변환|변환 기록|시스템|취소|모두 지우기|삭제|확인|음성 변환|변환할 음성을 선택해 주세요|음량 보정|음높이 추출 방식|음높이|인덱스 비율|고급 설정|녹음 중…|녹음 중지|녹음 완료|녹음하기|음성 모델|사용할 모델을 선택해 주세요|모델 목록|모델 추가|설정|변환하기|완료|저장|공유|기록|모델 병합".split("|")))
+          for p in app.rglob("*.swift"):
+              s=p.read_text()
+              for k,v in labels.items():
+                  for prefix in ['Text(', 'Label(', 'Button(', '.navigationTitle(']:
+                      s=s.replace(prefix+'"'+k+'"',prefix+'"'+v+'"')
+              p.write_text(s)
+          PY
           mlx_path=Demos/iOS/RVCNative/Vendor/mlx-swift
           mlx_revision=$(git -C upstream rev-parse "HEAD:$mlx_path")
           git clone --recurse-submodules https://github.com/ml-explore/mlx-swift.git upstream/$mlx_path
@@ -141,7 +213,7 @@ jobs:
           xcodebuild -workspace RVCNative.xcworkspace -scheme RVCNative \
             -configuration Release -destination 'generic/platform=iOS' -archivePath "$archive" \
             DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER=com.nyexgs.rvcnative \
-            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" "${auth_args[@]}" archive
+            MARKETING_VERSION=1.1 CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" "${auth_args[@]}" archive
           app_plist="$archive/Products/Applications/RVCNative.app/Info.plist"
           archive_sdk=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$app_plist")
           minimum_ios=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app_plist")
