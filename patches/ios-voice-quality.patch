@@ -1,28 +1,195 @@
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-index 38228a4..9bdcd9f 100644
+index 38228a4..01f5cfc 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-@@ -114,15 +114,28 @@ final class AudioProcessor: @unchecked Sendable {
-         let targetBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: targetFrameCount)!
-         var error: NSError? = nil
-         
+@@ -7,66 +7,83 @@ import MLXNN
+ final class AudioProcessor: @unchecked Sendable {
+     static let shared = AudioProcessor()
+     
+-    // Load audio file to MLXArray (1D float32)
+-    func loadAudio(url: URL, targetSampleRate: Double = 16000) throws -> (MLXArray, Double) {
+-        print("[AudioProcessor] Loading: \(url.path)")
++    private final class FileInput: @unchecked Sendable {
++        let file: AVAudioFile
++        let buffer: AVAudioPCMBuffer
++        var error: Error?
++
++        init(file: AVAudioFile) throws {
++            self.file = file
++            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 8192) else {
++                throw MLXError.caught("오디오 입력 버퍼를 만들 수 없어요.")
++            }
++            self.buffer = buffer
++        }
++
++        func read(packets: AVAudioPacketCount) -> AVAudioPCMBuffer? {
++            guard error == nil, file.framePosition < file.length else { return nil }
++            do {
++                try file.read(into: buffer, frameCount: min(buffer.frameCapacity, max(1, packets)))
++                return buffer.frameLength > 0 ? buffer : nil
++            } catch {
++                self.error = error
++                return nil
++            }
++        }
++    }
++
++    func prepareMonoInput(url: URL, scratchURL: URL) throws -> AVAudioFile {
+         let file = try AVAudioFile(forReading: url)
+-        print("[AudioProcessor] Format: \(file.fileFormat)")
+-        print("[AudioProcessor] Length: \(file.length)")
+-        
+-        // Read in the file's native processing format (handling stereo/mono)
+         let format = file.processingFormat
+-        let frameLength = AVAudioFrameCount(file.length)
+-        
+-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameLength) else {
+-            throw NSError(domain: "AudioProcessor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Buffer allocation failed"])
++        if format.sampleRate == 16000, format.channelCount == 1 {
++            return file
+         }
+-        
+-        try file.read(into: buffer)
+-        
+-        // Convert to Float array (Mono)
+-        let frames = Int(buffer.frameLength)
+-        var audioSamples = [Float](repeating: 0.0, count: frames)
+-        
+-        if let floatChannelData = buffer.floatChannelData {
+-            let channels = Int(format.channelCount)
+-            for c in 0..<channels {
+-                let data = UnsafeBufferPointer(start: floatChannelData[c], count: frames)
+-                for i in 0..<frames {
+-                    audioSamples[i] += data[i]
++        let input = try FileInput(file: file)
++        guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
++              let converter = AVAudioConverter(from: format, to: mono),
++              let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 8192) else {
++            throw MLXError.caught("오디오를 16 kHz 모노로 변환할 수 없어요.")
++        }
++
++        do {
++            let scratch = try AVAudioFile(forWriting: scratchURL, settings: mono.settings,
++                                          commonFormat: .pcmFormatFloat32, interleaved: false)
++            while true {
++                try Task.checkCancellation()
++                var error: NSError?
++                let status = converter.convert(to: output, error: &error) { packets, flag in
++                    let buffer = input.read(packets: packets)
++                    flag.pointee = buffer == nil ? .endOfStream : .haveData
++                    return buffer
+                 }
+-            }
+-            
+-            // Average if multiple channels
+-            if channels > 1 {
+-                let scale = 1.0 / Float(channels)
+-                for i in 0..<frames {
+-                    audioSamples[i] *= scale
++                if let error { throw error }
++                if let error = input.error { throw error }
++                if status == .error { throw MLXError.caught("오디오를 읽는 중 오류가 발생했어요.") }
++                if output.frameLength > 0 { try scratch.write(from: output) }
++                if status == .endOfStream { break }
++                if output.frameLength == 0, status == .inputRanDry {
++                    throw MLXError.caught("오디오를 끝까지 읽을 수 없어요.")
+                 }
+             }
+         }
+-        
+-        // Resample if necessary
+-        if file.fileFormat.sampleRate != targetSampleRate {
+-            // Simple linear interpolation or Accelerate vDSP for demo
+-            // For robust resale, we should use vDSP_desamp or AVAudioConverter
+-            // Using AVAudioConverter here for quality
+-            audioSamples = try resample(buffer: buffer, from: file.fileFormat.sampleRate, to: targetSampleRate)
++        return try AVAudioFile(forReading: scratchURL)
++    }
++
++    func readMono(_ file: AVAudioFile, range: Range<Int>) throws -> [Float] {
++        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
++                                            frameCapacity: AVAudioFrameCount(range.count)) else {
++            throw MLXError.caught("오디오 구간을 읽을 수 없어요.")
+         }
+-        
+-        // Create MLXArray
+-        let mlxArray = MLXArray(audioSamples)
+-        return (mlxArray, targetSampleRate)
++        file.framePosition = AVAudioFramePosition(range.lowerBound)
++        try file.read(into: buffer, frameCount: buffer.frameCapacity)
++        guard let channel = buffer.floatChannelData?[0], buffer.frameLength == buffer.frameCapacity else {
++            throw MLXError.caught("오디오 구간의 길이가 예상과 달라요.")
++        }
++        return Array(UnsafeBufferPointer(start: channel, count: range.count))
+     }
+-    
+-    // Save MLXArray to WAV
+-    func saveAudio(array: MLXArray, url: URL, sampleRate: Double = 40000) throws {
+-        let count = array.size
+-        let samples = array.asArray(Float.self)
+-        
+-        // 1. Define File Format: Int16 (Standard WAV)
+-        // This ensures compatibility with all players
+-        let fileSettings: [String: Any] = [
++
++    func openWAV(url: URL, sampleRate: Double) throws -> AVAudioFile {
++        let settings: [String: Any] = [
+             AVFormatIDKey: kAudioFormatLinearPCM,
+             AVSampleRateKey: sampleRate,
+             AVNumberOfChannelsKey: 1,
+@@ -75,63 +92,23 @@ final class AudioProcessor: @unchecked Sendable {
+             AVLinearPCMIsBigEndianKey: false,
+             AVLinearPCMIsNonInterleaved: false
+         ]
+-        
+-        // 2. Define Buffer Format: Float32
+-        // AVAudioFile processes in Float32 by default
+-        let bufferFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
+-        let buffer = AVAudioPCMBuffer(pcmFormat: bufferFormat, frameCapacity: AVAudioFrameCount(count))!
+-        buffer.frameLength = AVAudioFrameCount(count)
+-        
+-        // 3. Fill Buffer (Clamp checks are handled by CoreAudio conversion usually, but safe to clamp)
+-        if let channelData = buffer.floatChannelData?[0] {
+-             for i in 0..<count {
+-                 // conversion to Int16 implies clamping, but since we are keeping it as float
+-                 // we just ensure it's in -1...1 range so conversion doesn't overflow weirdly
+-                 channelData[i] = min(max(samples[i], -1.0), 1.0)
+-             }
+-        }
+-        
+-        // 4. Write
+-        try? FileManager.default.removeItem(at: url)
+-        
+-        // Initialize file with Int16 settings, but tell it we will provide Float32 data
+-        let file = try AVAudioFile(forWriting: url, settings: fileSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
+-        try file.write(from: buffer)
++        return try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+     }
+-    
+-    private func resample(buffer: AVAudioPCMBuffer, from sourceRate: Double, to targetRate: Double) throws -> [Float] {
+-        let sourceFormat = buffer.format
+-        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 1, interleaved: false)!
+-        
+-        guard let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
+-            throw NSError(domain: "AudioProcessor", code: 4, userInfo: [NSLocalizedDescriptionKey: "Converter init failed"])
+-        }
+-        
+-        let ratio = targetRate / sourceRate
+-        let targetFrameCount = AVAudioFrameCount(Double(buffer.frameLength) * ratio)
+-        
+-        // Restore declarations
+-        let targetBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: targetFrameCount)!
+-        var error: NSError? = nil
+-        
 -        struct BufferWrapper: @unchecked Sendable {
 -            let buffer: AVAudioPCMBuffer
-+        final class BufferSource: @unchecked Sendable {
-+            private let lock = NSLock()
-+            private var buffer: AVAudioPCMBuffer?
 +
-+            init(_ buffer: AVAudioPCMBuffer) {
-+                self.buffer = buffer
-+            }
-+
-+            func takeBuffer() -> AVAudioPCMBuffer? {
-+                lock.withLock {
-+                    let next = buffer
-+                    buffer = nil
-+                    return next
-+                }
-+            }
++    func append(_ samples: ArraySlice<Float>, to file: AVAudioFile) throws {
++        guard !samples.isEmpty else { return }
++        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
++                                            frameCapacity: AVAudioFrameCount(samples.count)),
++              let channel = buffer.floatChannelData?[0] else {
++            throw MLXError.caught("결과 오디오 버퍼를 만들 수 없어요.")
          }
 -        let wrapper = BufferWrapper(buffer: buffer)
 -        
@@ -30,15 +197,23 @@ index 38228a4..9bdcd9f 100644
 -        let inputBlock: AVAudioConverterInputBlock = { inNumPackets, outStatus in
 -            outStatus.pointee = .haveData
 -            return wrapper.buffer
-+        let source = BufferSource(buffer)
-+
-+        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
-+            let next = source.takeBuffer()
-+            outStatus.pointee = next == nil ? .endOfStream : .haveData
-+            return next
++        buffer.frameLength = buffer.frameCapacity
++        for (index, sample) in samples.enumerated() {
++            channel[index] = min(max(sample, -1), 1)
          }
-         
-         converter.convert(to: targetBuffer, error: &error, withInputFrom: inputBlock)
+-        
+-        converter.convert(to: targetBuffer, error: &error, withInputFrom: inputBlock)
+-        
+-        if let error = error { throw error }
+-        
+-        guard let floatData = targetBuffer.floatChannelData?[0] else { return [] }
+-        return Array(UnsafeBufferPointer(start: floatData, count: Int(targetBuffer.frameLength)))
++        try file.write(from: buffer)
+     }
++
+     // MARK: - Volume Envelope (RMS)
+     
+     /// Calculate RMS using Conv1d to match Librosa/Python implementation
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
 index dc5dc8e..000c3d6 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
@@ -102,11 +277,422 @@ index dc5dc8e..000c3d6 100644
      public func callAsFunction(_ inputValues: MLXArray) -> MLXArray {
          var x = feature_extractor(inputValues)
          x = feature_projection(x)
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
+index b4ba3aa..6c4bf87 100644
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
+@@ -184,17 +184,14 @@ class Encoder: Module {
+     
+     func callAsFunction(_ x: MLXArray) -> (MLXArray, [MLXArray]) {
+         var x = bn(x)
+-        print("DEBUG RMVPE Encoder: After input BN - min \(x.min().item(Float.self)), max \(x.max().item(Float.self)), mean \(x.mean().item(Float.self))")
+         var concatTensors: [MLXArray] = []
+ 
+         let layers = [l0, l1, l2, l3, l4]
+-        for (idx, layer) in layers.enumerated() {
++        for layer in layers {
+             let (t, pooled) = layer(x)
+-            print("DEBUG RMVPE Encoder: Layer \(idx) output - min \(t.min().item(Float.self)), max \(t.max().item(Float.self)), mean \(t.mean().item(Float.self))")
+             concatTensors.append(t)
+             if let p = pooled {
+                 x = p
+-                print("DEBUG RMVPE Encoder: Layer \(idx) pooled - min \(p.min().item(Float.self)), max \(p.max().item(Float.self)), mean \(p.mean().item(Float.self))")
+             } else {
+                 x = t
+             }
+@@ -208,26 +205,21 @@ class Encoder: Module {
+ class ConvTransposed2dBlock: Module {
+     let convTranspose: ConvTransposed2d
+     let outputPadding: (Int, Int)
+-    
++    let stride: (Int, Int)
++    let padding: (Int, Int)
++
+     init(inChannels: Int, outChannels: Int, stride: (Int, Int), padding: (Int, Int), outputPadding: (Int, Int)) {
+         self.outputPadding = outputPadding
+-        
+-        // Use ConvTransposed2d layer
+-        self.convTranspose = ConvTransposed2d(inputChannels: inChannels, outputChannels: outChannels, kernelSize: 3, stride: .init(stride), padding: .init(padding), bias: false)
+-        
++        self.stride = stride
++        self.padding = padding
++        self.convTranspose = ConvTransposed2d(inputChannels: inChannels, outputChannels: outChannels,
++            kernelSize: 3, stride: .init(stride), padding: .init(padding), bias: false)
+         super.init()
+     }
+-    
++
+     func callAsFunction(_ x: MLXArray) -> MLXArray {
+-        // x: [N, H, W, C]
+-        var y = convTranspose(x)
+-        
+-        // Manual output padding
+-        let (opH, opW) = outputPadding
+-        if opH > 0 || opW > 0 {
+-             y = padded(y, widths: [[0,0], [0, opH], [0, opW], [0,0]])
+-        }
+-        return y
++        MLX.convTransposed2d(x, convTranspose.weight, stride: .init(stride),
++                             padding: .init(padding), outputPadding: .init(outputPadding))
+     }
+ }
+ 
+@@ -358,13 +350,9 @@ class DeepUnet: Module {
+     }
+     
+     func callAsFunction(_ x: MLXArray) -> MLXArray {
+-        print("DEBUG RMVPE: DeepUnet input shape \(x.shape)")
+         let (encOut, concatTensors) = encoder(x)
+-        print("DEBUG RMVPE: Encoder output shape \(encOut.shape), concats: \(concatTensors.map { $0.shape })")
+         let interOut = intermediate(encOut)
+-        print("DEBUG RMVPE: Intermediate output shape \(interOut.shape)")
+         let decOut = decoder(interOut, concatTensors: concatTensors)
+-        print("DEBUG RMVPE: Decoder output shape \(decOut.shape)")
+         return decOut
+     }
+ }
+@@ -417,13 +405,7 @@ class PyTorchGRU: Module {
+         var outputs: [MLXArray] = []
+         
+         for t in 0..<L {
+-            let x_t = x[0..., t, 0...]  // [B, D]
+-            
+-            // Input projection: [B, 3*H]
+-            var gi = matmul(x_t, weight_ih.T)
+-            if let bias_ih = bias_ih {
+-                gi = gi + bias_ih
+-            }
++            let gi = projected[0..., t, 0...]
+             
+             // Hidden projection: [B, 3*H]
+             var gh = matmul(h, weight_hh.T)
+@@ -452,6 +434,7 @@ class PyTorchGRU: Module {
+             // New hidden state
+             h = (1 - z_t) * n_t + z_t * h
+             
++            if (t + 1) % 32 == 0 { MLX.eval(h) }
+             outputs.append(h)
+         }
+         
+@@ -581,11 +564,9 @@ class RMVPE: Module {
+         var x = mel
+         
+         x = unet(x) // [N, T, n_mels, 16]
+-        print("DEBUG: RMVPE UNet output stats: min \(x.min().item(Float.self)), max \(x.max().item(Float.self)), mean \(x.mean().item(Float.self))")
+         
+         // CNN expects [N, H, W, C]
+         x = cnn(x) // [N, T, n_mels, 3]
+-        print("DEBUG: RMVPE CNN output stats: min \(x.min().item(Float.self)), max \(x.max().item(Float.self)), mean \(x.mean().item(Float.self))")
+         
+         // Reshape for GRU: [N, T, n_mels * 3]
+         // CRITICAL: Transpose to [N, T, 3, n_mels] BEFORE flattening to match Python!
+@@ -597,10 +578,8 @@ class RMVPE: Module {
+         x = x.reshaped([B, T, -1])
+         
+         x = bigru(x) // [N, T, 512]
+-        print("DEBUG: RMVPE BiGRU output stats: min \(x.min().item(Float.self)), max \(x.max().item(Float.self)), mean \(x.mean().item(Float.self))")
+         
+         x = linear(x) // [N, T, 360]
+-        print("DEBUG: RMVPE Linear output stats: min \(x.min().item(Float.self)), max \(x.max().item(Float.self)), mean \(x.mean().item(Float.self))")
+         
+         x = dropout(x)
+         x = sigmoid(x)
+@@ -618,95 +597,25 @@ class RMVPE: Module {
+         /// 2. Correct F0 formula: f0 = 10 * 2^(cents/1200)
+         /// This reduced cents prediction error from 349.7 to 1.5 cents!
+ 
+-        // hidden: [N, T, 360] or [T, 360]
+-        var h = hidden
+-        if h.ndim == 3 {
+-            h = h[0]  // Take first batch element -> [T, 360]
+-        }
+-
+-        // Find center (argmax) for each frame
+-        let center = MLX.argMax(h, axis: -1)  // [T]
+-
+-        // Pad hidden for window gathering (matches PyTorch)
+-        // Pad axis 1 (freq axis) by 4 on each side
+-        let salience = MLX.padded(h, widths: [IntOrPair((0, 0)), IntOrPair((4, 4))])  // [T, 368]
+-
+-        // Adjust center indices to account for padding
+-        let centerPadded = center + 4
+-
+-        // Pad cents_mapping once (outside loop for efficiency)
+-        let centsMappingPadded = MLX.padded(centMapping, widths: [IntOrPair((4, 4))])
+-
+-        // Extract 9-sample windows around each center
+-        // For each frame t, we want salience[t, center[t]-4:center[t]+5]
+-        // and cents_mapping[center[t]-4:center[t]+5]
+-        let T = h.shape[0]
+-        var centsPredArray: [Float] = []
+-
+-        for t in 0..<T {
+-            let centerIdx = Int(centerPadded[t].item(Int32.self))
+-            let start = centerIdx - 4
+-            let end = centerIdx + 5  // Python uses [start:end] which is exclusive of end
+-
+-            // Extract window from salience
+-            let salienceWindow = salience[t, start..<end]  // [9]
+-
+-            // Extract corresponding cents values
+-            let centsWindow = centsMappingPadded[start..<end]  // [9]
+-
+-            // Weighted average of cents
+-            let product: MLXArray = salienceWindow * centsWindow
+-            let productSum = MLX.sum(product).item(Float.self)
+-            let weightSum = MLX.sum(salienceWindow).item(Float.self)
+-
+-            // Avoid division by zero
+-            if weightSum > 0 {
+-                let centValue: Float = productSum / weightSum
+-                centsPredArray.append(centValue)
+-            } else {
+-                centsPredArray.append(0.0)
+-            }
+-        }
+-
+-        // Convert array to MLXArray
+-        var centsPred = MLXArray(centsPredArray)
+-
+-        // Apply threshold based on max salience
+-        // Python: cents_pred[maxx <= thred] = 0
+-        // This zeros out cents_pred for unvoiced segments (low salience)
+-        let maxx = MLX.max(salience, axis: 1)  // [T]
+-        
+-        // DEBUG: Check maxx values
+-        let maxxMin = maxx.min().item(Float.self)
+-        let maxxMax = maxx.max().item(Float.self)
+-        let maxxMean = maxx.mean().item(Float.self)
+-        print("DEBUG RMVPE: maxx stats: min=\(maxxMin), max=\(maxxMax), mean=\(maxxMean), thred=\(thred)")
+-        
+-        let voicedMask = maxx .> thred  // True where voiced (high salience)
+-        let numVoiced = MLX.sum(voicedMask.asType(Float.self)).item(Float.self)
+-        print("DEBUG RMVPE: voiced frames: \(numVoiced) / \(T) (\(100*numVoiced/Float(T))%)")
+-        
+-        centsPred = centsPred * voicedMask.asType(centsPred.dtype)
+-
+-        // Convert cents to F0 using CORRECT formula
+-        // Python line 401: f0 = 10 * (2 ** (cents_pred / 1200))
+-        var f0 = 10.0 * MLX.pow(2.0, centsPred / 1200.0)
+-
+-        // Zero out unvoiced frames (where f0 would be ~10 Hz)
+-        // Python line 402: f0[f0 == 10] = 0
+-        // Use voicedMask directly since that's more reliable than floating point comparison
+-        f0 = f0 * voicedMask.asType(f0.dtype)
+-
+-        return f0.expandedDimensions(axis: -1)  // [T, 1]
++        let frames = hidden.ndim == 3 ? hidden[0] : hidden
++        let center = MLX.argMax(frames, axis: -1).asType(Int32.self).expandedDimensions(axis: -1)
++        let offsets = MLXArray(-4...4).asType(Int32.self)
++        let bins = center + offsets
++        let valid = MLX.logicalAnd(bins .>= 0, bins .< 360)
++        let indices = MLX.where(valid, bins, MLXArray(Int32(0)))
++        let salience = MLX.where(valid, MLX.takeAlong(frames, indices, axis: -1), MLXArray(0.0))
++        let cents = MLX.sum(salience * centMapping[indices], axis: -1)
++            / MLX.maximum(MLX.sum(salience, axis: -1), 1e-10)
++        let voiced = MLX.max(frames, axis: -1) .> thred
++        let f0 = MLX.where(voiced, 10 * MLX.pow(2.0, cents / 1200), MLXArray(0.0))
++        return f0.expandedDimensions(axis: -1)
+     }
+-    
++
+     // Helper to run full inference
+     func infer(audio: MLXArray, thred: Float = 0.03) -> MLXArray {
+         // audio: [T]
+         let melProcessor = MelSpectrogram()
+-        melProcessor.debug_mel_filterbank()
+         let mel = melProcessor(audio) // [n_mels, T_frames] (Log Mel) (128, T)
+-        print("DEBUG: Mel Spectrogram Stats: min \(mel.min().item(Float.self)), max \(mel.max().item(Float.self)), shape \(mel.shape)")
+         
+         // Model expects [1, T, n_mels, 1]
+         // mel: [128, T]
+@@ -727,11 +636,9 @@ class RMVPE: Module {
+         
+         // [128, T_padded] -> [T_padded, 128] -> [1, T_padded, 128, 1]
+         let melInput = melPadded.transposed().expandedDimensions(axis: 0).expandedDimensions(axis: -1)
+-        print("DEBUG: RMVPE melInput stats: min \(melInput.min().item(Float.self)), max \(melInput.max().item(Float.self)), shape \(melInput.shape)")
+         
+         // Run model
+         let hidden = self(melInput) // [1, T_padded, 360]
+-        print("DEBUG: RMVPE hidden stats: min \(hidden.min().item(Float.self)), max \(hidden.max().item(Float.self)), mean \(hidden.mean().item(Float.self))")
+         
+         // Take only original n_frames
+         let hiddenTrimmed = hidden[0..., 0..<nFrames, 0...]
+@@ -739,16 +646,9 @@ class RMVPE: Module {
+         // Decode
+         let f0 = self.decode(hiddenTrimmed, thred: thred) // [T, 1]
+         
+-        // DEBUG Stats
+-        let f0_min = f0.min().item(Float.self)
+-        let f0_max = f0.max().item(Float.self)
+-        let f0_mean = f0.mean().item(Float.self)
+-        print("DEBUG: RMVPE F0 Stats: min \(f0_min), max \(f0_max), mean \(f0_mean), shape \(f0.shape)")
+-
+         // CRITICAL: Add batch dimension to match RVCInference expectations
+         // decode() returns [T, 1], we need [1, T, 1] for the pipeline
+         let f0_batched = f0.expandedDimensions(axis: 0)  // [T, 1] -> [1, T, 1]
+-        print("DEBUG: RMVPE F0 final shape: \(f0_batched.shape)")
+ 
+         return f0_batched
+     }
+@@ -832,15 +732,6 @@ class MelSpectrogram {
+         return MLXArray(filterbank_data, [n_mels, n_freqs])
+     }
+     
+-    func debug_mel_filterbank() {
+-        if mel_filterbank == nil { mel_filterbank = create_mel_filterbank() }
+-        let fb = mel_filterbank!
+-        print("DEBUG: Mel Filterbank Stats - shape: \(fb.shape), min: \(fb.min().item(Float.self)), max: \(fb.max().item(Float.self)), mean: \(fb.mean().item(Float.self))")
+-        // Log first 10 values of first filter
+-        let slice = fb[0, 0..<10].asType(Float.self)
+-        MLX.eval(slice)
+-        print("DEBUG: Mel Filterbank [0, :10]: \(slice.asArray(Float.self))")
+-    }
+     func create_window() -> MLXArray {
+         var win: [Float] = []
+         for i in 0..<win_length {
+@@ -851,7 +742,6 @@ class MelSpectrogram {
+     }
+     
+     func callAsFunction(_ audio: MLXArray) -> MLXArray {
+-        print("DEBUG: MelSpectrogram input audio: min \(audio.min().item(Float.self)), max \(audio.max().item(Float.self))")
+         // audio: [T]
+         if mel_filterbank == nil { mel_filterbank = create_mel_filterbank() }
+         if window == nil { window = create_window() }
+@@ -870,8 +760,6 @@ class MelSpectrogram {
+         
+         let audio_padded = concatenated([leftPad, audio, rightPad], axis: 0)
+         
+-        print("DEBUG: RMVPE Audio Padded [0...20]: \(audio_padded[0..<20].asArray(Float.self))")
+-        print("DEBUG: RMVPE Audio Padded Center [512-10...512+10]: \(audio_padded[502..<522].asArray(Float.self))")
+         
+         let len_p = audio_padded.shape[0]
+         let num_frames = 1 + (len_p - n_fft) / hop_length
+@@ -885,8 +773,6 @@ class MelSpectrogram {
+         
+         let win = window!
+         let frames_w = frames * win
+-        print("DEBUG: RMVPE Window stats: min \(win.min().item(Float.self)), max \(win.max().item(Float.self)), sum \(win.sum().item(Float.self))")
+-        print("DEBUG: RMVPE frames_w stats: min \(frames_w.min().item(Float.self)), max \(frames_w.max().item(Float.self)), mean \(frames_w.mean().item(Float.self))")
+         
+         // FFT
+         // Using MLXFFT.rfft
+@@ -894,25 +780,11 @@ class MelSpectrogram {
+         
+         // Magnitude
+         let magnitude = abs(spectrum)
+-        print("DEBUG: RMVPE Magnitude stats: min \(magnitude.min().item(Float.self)), max \(magnitude.max().item(Float.self)), mean \(magnitude.mean().item(Float.self))")
+         
+         let mel = matmul(mel_filterbank!, magnitude.transposed())
+-        print("DEBUG: RMVPE Mel (pre-log) stats: min \(mel.min().item(Float.self)), max \(mel.max().item(Float.self)), mean \(mel.mean().item(Float.self))")
+         
+         let log_mel = MLX.log(maximum(mel, 1e-5))
+         
+-        let melMin = log_mel.min().item(Float.self)
+-        let melMax = log_mel.max().item(Float.self)
+-        let melMean = log_mel.mean().item(Float.self)
+-        print("DEBUG: Mel Spectrogram Stats: min \(melMin), max \(melMax), mean \(melMean), shape \(log_mel.shape)")
+-        
+-        // Log first frame (column 0), first 10 bins (rows 0-9)
+-        // log_mel shape is [128, T]
+-        let slice = log_mel[0..<10, 0].asType(Float.self)
+-        MLX.eval(slice)
+-        let sliceArr = slice.asArray(Float.self)
+-        print("DEBUG: Mel[0, :10]: \(sliceArr)")
+-        
+         return log_mel
+     }
+ }
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCChunkPlan.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCChunkPlan.swift
+new file mode 100644
+index 0000000..38e24fa
+--- /dev/null
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCChunkPlan.swift
+@@ -0,0 +1,64 @@
++import Foundation
++
++struct RVCChunkPlan {
++    let sampleCount: Int
++    let outputRate: Int
++    private static let inputRate = 16000
++    private static let step = 51_200
++    private static let overlap = 1_280
++    private static let context = 10_240
++
++    var chunkCount: Int {
++        sampleCount == 0 ? 0 : (sampleCount - 1) / Self.step + 1
++    }
++
++    var outputLength: Int { outputPosition(sampleCount) }
++
++    struct Chunk {
++        let source: Range<Int>
++        let leftPadding: Int
++        let rightPadding: Int
++        let outputCrop: Range<Int>
++        let outputOverlap: Int
++
++        func padded(_ samples: [Float]) -> [Float] {
++            let period = max(1, 2 * (samples.count - 1))
++            func reflected(_ index: Int) -> Float {
++                let offset = (index % period + period) % period
++                return samples[min(offset, period - offset)]
++            }
++            return (-leftPadding..<0).map(reflected) + samples
++                + (samples.count..<(samples.count + rightPadding)).map(reflected)
++        }
++    }
++
++    func chunk(at index: Int) -> Chunk {
++        let start = index * Self.step
++        let stop = min(sampleCount, start + Self.step)
++        let overlapStop = min(sampleCount, stop + Self.overlap)
++        let contextStart = start - Self.context
++        let contextStop = overlapStop + Self.context
++        let source = max(0, contextStart)..<min(sampleCount, contextStop)
++        let cropStart = outputPosition(start) - outputPosition(contextStart)
++        let cropEnd = cropStart + outputPosition(overlapStop) - outputPosition(start)
++        return Chunk(
++            source: source,
++            leftPadding: source.lowerBound - contextStart,
++            rightPadding: contextStop - source.upperBound,
++            outputCrop: cropStart..<cropEnd,
++            outputOverlap: outputPosition(overlapStop) - outputPosition(stop)
++        )
++    }
++
++    private func outputPosition(_ inputPosition: Int) -> Int {
++        inputPosition * outputRate / Self.inputRate
++    }
++
++    static func crossfade(_ next: inout [Float], with previous: [Float]) {
++        for index in previous.indices {
++            let phase = Float(index + 1) / Float(previous.count + 1)
++            let blend = (1 - cos(.pi * phase)) * 0.5
++            next[index] = previous[index] * (1 - blend) + next[index] * blend
++        }
++    }
++}
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
-index a097f9b..9591c00 100644
+index a097f9b..95af212 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
-@@ -90,61 +90,11 @@ import MLXNN
+@@ -1,5 +1,6 @@
+ 
+ import Foundation
++import AVFoundation
+ import MLX
+ import MLXRandom
+ import MLXNN
+@@ -20,6 +21,7 @@ import MLXNN
+         var dspPitch: DSPPitchExtractor?
+         var indexManager: IndexManager?
+         var indexRate: Float = 0.75
++        private var isInferring = false
+         var modelSampleRate: Int = 40000  // Detected from model config
+         
+         private func log(_ message: String) {
+@@ -90,61 +92,11 @@ import MLXNN
              log("RVCInference: Loading Hubert from \(hubertURL.lastPathComponent)")
              let hubertWeights = try MLX.loadArrays(url: hubertURL)
              
@@ -173,7 +759,7 @@ index a097f9b..9591c00 100644
              // 2. Load Synthesizer (TextEncoder + Flow + Generator)
              log("RVCInference: Loading Synthesizer from \(modelURL.lastPathComponent)")
              let modelWeights: [String: MLXArray]
-@@ -234,6 +184,11 @@ import MLXNN
+@@ -234,6 +186,11 @@ import MLXNN
              }
              log("RVCInference: Final architecture - upsampleRates=\(detectedUpsRates), kernelSizes=\(detectedKernelSizes), sampleRate=\(detectedSR)")
  
@@ -185,7 +771,7 @@ index a097f9b..9591c00 100644
              // Initialize Synthesizer with architecture from config
              self.synthesizer = Synthesizer(
                  interChannels: 192,
-@@ -244,7 +199,7 @@ import MLXNN
+@@ -244,7 +201,7 @@ import MLXNN
                  kernelSize: 3,
                  pDropout: 0.0,
                  embeddingDim: 768,
@@ -194,7 +780,7 @@ index a097f9b..9591c00 100644
                  ginChannels: 256,
                  useF0: true,
                  upsampleRates: detectedUpsRates,
-@@ -265,7 +220,8 @@ import MLXNN
+@@ -265,7 +222,8 @@ import MLXNN
              // Helper: Check if a key needs .conv inserted (for Conv1d wrapper classes)
              func needsConvInsertion(_ key: String) -> Bool {
                  // Generator Conv1d wrappers (NOT ConvTranspose1d - now using native)
@@ -204,7 +790,7 @@ index a097f9b..9591c00 100644
                  // dec.up_* uses native ConvTransposed1d, no .conv wrapper
                  if key.contains("dec.noise_conv_") { return true }
                  if key.contains("dec.resblock_") && (key.contains(".c1_") || key.contains(".c2_")) { return true }
-@@ -445,6 +401,15 @@ import MLXNN
+@@ -445,6 +403,15 @@ import MLXNN
                  log("DEBUG: synthParams[dec.m_source.l_linear.bias] NOT FOUND - NSF will use init bias!")
              }
  
@@ -220,10 +806,165 @@ index a097f9b..9591c00 100644
              self.synthesizer?.update(parameters: ModuleParameters.unflattened(synthParams))
              self.synthesizer?.train(false)  // CRITICAL: Set to eval mode (disables Dropout, uses BatchNorm running stats)
              log("RVCInference: Successfully loaded Synthesizer with \(synthParams.count) weight keys")
-@@ -697,6 +662,19 @@ import MLXNN
+@@ -610,203 +577,146 @@ import MLXNN
+             indexRate: Float = 0.75,       // Feature retrieval blend
+             volumeEnvelope: Float = 1.0
+         ) async {
++            guard !isInferring else { return }
++            isInferring = true
++            defer { isInferring = false }
+             lastInferenceError = nil
++            let work = outputURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
++            let temporaryWAV = work.appendingPathComponent("converted.wav")
+             do {
+-                DispatchQueue.main.async { self.status = "Loading Audio..." }
+-                
+-                // Load whole audio (Float array size is fine, just not tensors)
+-                let (audioArray, _) = try AudioProcessor.shared.loadAudio(url: audioURL)
+-                // audioArray: [TotalSamples]
+-                
+-                let totalSamples = audioArray.size
+-                guard totalSamples > 0 else {
+-                    throw MLXError.caught("The input audio has no samples.")
+-                }
+-                log("RVCInference: Processing \(totalSamples) samples (\(Float(totalSamples)/16000.0)s at 16kHz)")
+-                
+-                DispatchQueue.main.async { self.status = "Processing..." }
+-                
+-                // Process entire audio in one pass (simpler, avoids chunk boundary artifacts)
+-                // For iOS memory constraints, we limit to ~30s audio for now
+-                let maxSamples = 16000 * 30  // 30 seconds at 16kHz
+-                var audioToProcess = audioArray
+-                if totalSamples > maxSamples {
+-                    log("RVCInference: Audio too long (\(totalSamples) samples), truncating to \(maxSamples)")
+-                    audioToProcess = audioArray[0..<maxSamples]
+-                }
+-                
+-                // Apply high-pass filter (Butterworth 5th order, 48Hz)
+-                // Matches Python: signal.butter(5, 48, btype="high", fs=16000) + filtfilt
+-                audioToProcess = applyButterworthHighPass(audioToProcess)
+-                
+-                // Add padding for model context (1s each side, reflect mode)
+-                // Matches Python: np.pad(audio, (16000, 16000), mode="reflect")
+-                let padSamples = 1600
+-                let audioPadded = padReflect(audioToProcess, padding: padSamples)
+-                
+-                // Run inference on full audio
+-                let outputPadded = try await inferChunk(
+-                    chunk: audioPadded,
+-                    pitchShift: pitchShift,
+-                    f0Method: f0Method,
+-                    indexRate: indexRate
+-                )
+-                MLX.eval(outputPadded)
+-                
+-                // Calculate crop to remove padding from output
+-                // Input is at 16kHz, output is at model sample rate
+-                let outputRatio: Float = Float(self.modelSampleRate) / 16000.0
+-                let cropSamples = Int(Float(padSamples) * outputRatio)
+-                
+-                guard outputPadded.ndim == 3, outputPadded.shape[0] == 1,
+-                      outputPadded.shape[2] == 1, outputPadded.shape[1] > 0 else {
+-                    throw MLXError.caught("The synthesizer returned invalid audio dimensions: \(outputPadded.shape).")
++                try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
++                defer { try? FileManager.default.removeItem(at: work) }
++                status = "오디오 읽는 중"
++                let processor = AudioProcessor.shared
++                let input = try processor.prepareMonoInput(url: audioURL, scratchURL: work.appendingPathComponent("input.caf"))
++                let plan = RVCChunkPlan(sampleCount: Int(input.length), outputRate: modelSampleRate)
++                guard plan.chunkCount > 0 else { throw MLXError.caught("변환할 오디오가 비어 있어요.") }
++
++                do {
++                    let output = try processor.openWAV(url: temporaryWAV, sampleRate: Double(modelSampleRate))
++                    var pending: [Float] = []
++                    for index in 0..<plan.chunkCount {
++                        try Task.checkCancellation()
++                        status = "변환 중 (\(index + 1)/\(plan.chunkCount))"
++                        await Task.yield()
++
++                        let chunk = plan.chunk(at: index)
++                        let source = try processor.readMono(input, range: chunk.source)
++                        var converted = try renderChunk(
++                            chunk, source: source, pitchShift: pitchShift,
++                            f0Method: f0Method, indexRate: indexRate, gain: volumeEnvelope
++                        )
++                        RVCChunkPlan.crossfade(&converted, with: pending)
++                        let flushEnd = converted.count - chunk.outputOverlap
++                        try processor.append(converted[..<flushEnd], to: output)
++                        pending = Array(converted[flushEnd...])
++                        MLX.Memory.clearCache()
++                    }
++                    try processor.append(pending[...], to: output)
++                    guard output.framePosition == Int64(plan.outputLength) else {
++                        throw MLXError.caught("변환된 오디오 길이를 확인할 수 없어요.")
++                    }
+                 }
+-                let outputLen = outputPadded.shape[1]
+-                let coreStart = cropSamples
+-                let coreEnd = outputLen - cropSamples
+-                
+-                var finalOutput: MLXArray
+-                if coreEnd > coreStart {
+-                    finalOutput = outputPadded[0..., coreStart..<coreEnd, 0...].squeezed(axes: [0, 2])
++                if FileManager.default.fileExists(atPath: outputURL.path) {
++                    _ = try FileManager.default.replaceItemAt(outputURL, withItemAt: temporaryWAV)
+                 } else {
+-                    // Fallback if output is too short
+-                    finalOutput = outputPadded.squeezed(axes: [0, 2])
++                    try FileManager.default.moveItem(at: temporaryWAV, to: outputURL)
+                 }
+-                
+-                MLX.eval(finalOutput)
+-
+-                // Apply volume envelope scaling
+-                if volumeEnvelope != 1.0 {
+-                    finalOutput = finalOutput * volumeEnvelope
+-                    MLX.eval(finalOutput)
+-                }
+-
+-                let outputSampleRate: Double = Double(self.modelSampleRate)
+-
+-                log("RVCInference: Saving \(finalOutput.size) samples to \(outputURL.path)")
+-                try AudioProcessor.shared.saveAudio(array: finalOutput, url: outputURL, sampleRate: outputSampleRate)
+-                
+-                log("RVCInference: Done!")
+-                DispatchQueue.main.async { self.status = "Done!" }
+-                
++                status = "Done!"
+             } catch {
+                 lastInferenceError = error.localizedDescription
++                status = "Error: \(error.localizedDescription)"
+                 log("RVCInference Error: \(error)")
+-                DispatchQueue.main.async { self.status = "Error: \(error.localizedDescription)" }
              }
          }
-         
+-        
++
++        private func renderChunk(
++            _ chunk: RVCChunkPlan.Chunk, source: [Float], pitchShift: Int,
++            f0Method: String, indexRate: Float, gain: Float
++        ) throws -> [Float] {
++            try autoreleasepool {
++                let input = applyButterworthHighPass(MLXArray(chunk.padded(source)))
++                let result = try inferChunk(chunk: input, pitchShift: pitchShift, f0Method: f0Method, indexRate: indexRate)
++                return try MLX.withError { errors in
++                    try errors.check()
++                    guard result.ndim == 3, result.shape[0] == 1, result.shape[2] == 1,
++                          result.shape[1] >= chunk.outputCrop.upperBound else {
++                        throw MLXError.caught("변환된 오디오 구간의 길이가 예상과 달라요.")
++                    }
++                    let audio = (result[0, chunk.outputCrop, 0] * gain).asType(.float32)
++                    MLX.eval(audio)
++                    try errors.check()
++                    let samples = audio.asArray(Float.self)
++                    guard samples.allSatisfy(\.isFinite) else {
++                        throw MLXError.caught("변환된 오디오에 잘못된 값이 있어요.")
++                    }
++                    return samples
++                }
++            }
++        }
++
 +        private func pitchExtractor() -> DSPPitchExtractor {
 +            if let dspPitch { return dspPitch }
 +            let extractor = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
@@ -240,7 +981,23 @@ index a097f9b..9591c00 100644
          private func inferChunk(
              chunk: MLXArray,
              pitchShift: Int,
-@@ -719,8 +697,13 @@ import MLXNN
+             f0Method: String,
+             indexRate: Float
+-        ) async throws -> MLXArray {
++        ) throws -> MLXArray {
+             // chunk: [T] - 16kHz
+             
+-            // DEBUG: Log audio input stats
+-            log("DEBUG: Audio input - shape: \(chunk.shape), min: \(chunk.min().item(Float.self)), max: \(chunk.max().item(Float.self)), mean: \(chunk.mean().item(Float.self))")
+-            
+-            // Log first 20 audio samples
+-            let audioSlice = chunk[0..<min(20, chunk.shape[0])].asType(Float.self)
+-            MLX.eval(audioSlice)
+-            let audioSamples = audioSlice.asArray(Float.self)
+-            log("DEBUG: Audio input (padded, filtered) first 20 samples: \(audioSamples)")
+-             
+             // 1. Hubert Feature Extraction (16kHz -> 50fps)
+             let audioInput = chunk.expandedDimensions(axis: 0) // [1, T]
              guard let hubertModel = hubertModel else {
                  throw NSError(domain: "RVCInference", code: 1, userInfo: [NSLocalizedDescriptionKey: "Hubert model missing"])
              }
@@ -256,13 +1013,17 @@ index a097f9b..9591c00 100644
              MLX.Memory.clearCache()  // MEMORY FIX: Clear after HuBERT
              log("DEBUG: HuBERT output shape: \(hubertFeatures.shape)")
              
-@@ -733,78 +716,23 @@ import MLXNN
- 
+-            // DEBUG: Log first HuBERT frame's first 5 features
+-            let hubertSlice = hubertFeatures[0, 0, 0..<5].asType(Float.self)
+-            MLX.eval(hubertSlice)
+-            let hubertSamples = hubertSlice.asArray(Float.self)
+-            log("DEBUG: HuBERT[0,0,:5]: \(hubertSamples)")
+-
+-
              // 2. F0 Estimation (16kHz -> 100fps)
              // Dispatch to appropriate F0 method
 -            var f0: MLXArray
-+            let f0: MLXArray
-             switch f0Method.lowercased() {
+-            switch f0Method.lowercased() {
 -            case "crepe", "crepe-full":
 -                if let crepe = crepe {
 -                    f0 = crepe.getF0(audio: chunk, f0Min: 50.0, f0Max: 1100.0, threshold: 0.1)
@@ -287,27 +1048,30 @@ index a097f9b..9591c00 100644
 -                    log("WARN: CREPE-tiny not loaded, falling back to RMVPE")
 -                    if let rmvpe = rmvpe {
 -                        f0 = rmvpe.infer(audio: chunk, thred: 0.03)
--                    } else {
++            let f0 = try MLX.withError { errors in
++                let pitch: MLXArray
++                switch f0Method.lowercased() {
++                case "crepe", "crepe-full", "crepe-tiny":
++                    if let crepe {
++                        pitch = crepe.getF0(audio: chunk, f0Min: 50, f0Max: 1100, threshold: 0.1)
+                     } else {
 -                        let frames = hubertFeatures.shape[1] * 2
 -                        f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
--                    }
++                        log("CREPE weights unavailable; using RMVPE or DIO.")
++                        pitch = estimateRMVPEOrDIO(chunk)
+                     }
 -                }
 -
 -            case "rmvpe":
 -                if let rmvpe = rmvpe {
 -                    f0 = rmvpe.infer(audio: chunk, thred: 0.03)
-+            case "crepe", "crepe-full", "crepe-tiny":
-+                if let crepe {
-+                    f0 = crepe.getF0(audio: chunk, f0Min: 50, f0Max: 1100, threshold: 0.1)
-                 } else {
+-                } else {
 -                    log("WARN: RMVPE not loaded, using fallback F0")
 -                    let frames = hubertFeatures.shape[1] * 2
 -                    f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
-+                    log("CREPE weights unavailable; using RMVPE or DIO.")
-+                    f0 = estimateRMVPEOrDIO(chunk)
-                 }
+-                }
 -
-             case "dio":
+-            case "dio":
 -                // Initialize DSP extractor if needed
 -                if dspPitch == nil {
 -                    dspPitch = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
@@ -315,24 +1079,21 @@ index a097f9b..9591c00 100644
 -                f0 = dspPitch!.dio(audio: chunk, f0Min: 50.0, f0Max: 1100.0)
 -                log("DEBUG: DIO F0 shape: \(f0.shape)")
 -
-+                f0 = pitchExtractor().dio(audio: chunk, f0Min: 50, f0Max: 1100)
-             case "pm":
+-            case "pm":
 -                if dspPitch == nil {
 -                    dspPitch = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
 -                }
 -                f0 = dspPitch!.pm(audio: chunk, f0Min: 50.0, f0Max: 1100.0)
 -                log("DEBUG: PM F0 shape: \(f0.shape)")
 -
-+                f0 = pitchExtractor().pm(audio: chunk, f0Min: 50, f0Max: 1100)
-             case "harvest":
+-            case "harvest":
 -                if dspPitch == nil {
 -                    dspPitch = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
 -                }
 -                f0 = dspPitch!.harvest(audio: chunk, f0Min: 50.0, f0Max: 1100.0)
 -                log("DEBUG: HARVEST F0 shape: \(f0.shape)")
 -
-+                f0 = pitchExtractor().harvest(audio: chunk, f0Min: 50, f0Max: 1100)
-             default:
+-            default:
 -                // Unknown method - use RMVPE
 -                log("WARN: Unknown F0 method '\(f0Method)', using RMVPE")
 -                if let rmvpe = rmvpe {
@@ -341,11 +1102,25 @@ index a097f9b..9591c00 100644
 -                    let frames = hubertFeatures.shape[1] * 2
 -                    f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
 -                }
-+                f0 = estimateRMVPEOrDIO(chunk)
++                case "dio":
++                    pitch = pitchExtractor().dio(audio: chunk, f0Min: 50, f0Max: 1100)
++                case "pm":
++                    pitch = pitchExtractor().pm(audio: chunk, f0Min: 50, f0Max: 1100)
++                case "harvest":
++                    pitch = pitchExtractor().harvest(audio: chunk, f0Min: 50, f0Max: 1100)
++                default:
++                    pitch = estimateRMVPEOrDIO(chunk)
++                }
++                try errors.check()
++                MLX.eval(pitch)
++                try errors.check()
++                return pitch
              }
-             MLX.eval(f0)
+-            MLX.eval(f0)
              MLX.Memory.clearCache()  // MEMORY FIX: Clear after F0 estimation
-@@ -849,7 +777,7 @@ import MLXNN
+             
+             // 3. Upsample Hubert Features to match F0 (100fps)
+@@ -849,7 +759,7 @@ import MLXNN
              pitch = MLX.where(f0Hz .<= f0_min, MLXArray(1.0), pitch) 
              pitch = MLX.maximum(pitch, 1.0)
              pitch = MLX.minimum(pitch, 255.0)
@@ -354,6 +1129,85 @@ index a097f9b..9591c00 100644
              
              // 5. Sync lengths
              let p_len_val = min(phone.shape[1], f0Hz.shape[1])
+@@ -861,32 +771,6 @@ import MLXNN
+             let pitchFinal = pitchBuckets[0..., 0..<p_len_val]
+             let phoneLengths = MLXArray([Int32(p_len_val)])
+             
+-            // LOGGING FOR PARITY CHECK: Dump first 20 values of inputs
+-            if true { // Always log for debug
+-                log("DEBUG DATA DUMP:")
+-                
+-                // 1. F0 (Raw Hz) - use asArray to avoid .item() precondition failure
+-                let f0Slice = nsff0[0, 0..<min(20, p_len_val), 0].asType(Float.self)
+-                MLX.eval(f0Slice)
+-                let f0Values = f0Slice.asArray(Float.self)
+-                let f0Str = "F0 (First 20): [\(f0Values.map { String(format: "%.4f", $0) }.joined(separator: ", "))]"
+-                log(f0Str)
+-                
+-                // 2. Pitch (Buckets)
+-                let pitchSlice = pitchFinal[0, 0..<min(20, p_len_val)].asType(Int32.self)
+-                MLX.eval(pitchSlice)
+-                let pitchValues = pitchSlice.asArray(Int32.self)
+-                let pitchStr = "Pitch (First 20): [\(pitchValues.map { String($0) }.joined(separator: ", "))]"
+-                log(pitchStr)
+-                
+-                // 3. Phone (First feature of first 20 frames)
+-                let phoneSlice = phone[0, 0..<min(20, p_len_val), 0].asType(Float.self)
+-                MLX.eval(phoneSlice)
+-                let phoneValues = phoneSlice.asArray(Float.self)
+-                let phoneStr = "Phone[0] (First 20): [\(phoneValues.map { String(format: "%.4f", $0) }.joined(separator: ", "))]"
+-                log(phoneStr)
+-            }
+-            
+             // 6. Synthesizer Inference
+             guard let synthesizer = synthesizer else {
+                 throw NSError(domain: "RVCInference", code: 1, userInfo: [NSLocalizedDescriptionKey: "Synthesizer missing"])
+@@ -1000,45 +884,4 @@ import MLXNN
+             return MLXArray(resultFloat)
+         }
+         
+-        /// Manual reflect padding matching numpy.pad(mode='reflect')
+-        /// Pads with the reflection of the vector mirrored on the first and last values of the vector
+-        private func padReflect(_ audio: MLXArray, padding: Int) -> MLXArray {
+-            MLX.eval(audio)
+-            let samples = audio.asArray(Float.self)
+-            let n = samples.count
+-            
+-            guard n > 1 else { return audio }
+-            
+-            // Left pad: reverse of samples[1...padding]
+-            // If padding > n, this simple logic fails, but we assume padding < n (16000 < 30s audio)
+-            // Python: pad=2, [0,1,2] -> [2,1, 0,1,2]
+-            
+-            var leftPad: [Float] = []
+-            if padding > 0 {
+-                // indices: 1 to padding
+-                let start = 1
+-                let end = min(padding, n - 1)
+-                if end >= start {
+-                    leftPad = Array(samples[start...end].reversed())
+-                }
+-            }
+-            
+-            var rightPad: [Float] = []
+-            if padding > 0 {
+-                // indices: (n-1-padding) to (n-2)
+-                // Python: pad=2, [0,1,2] -> [0,1,2, 1,0]
+-                // indices reflected around last element (2): 1, 0
+-                // indices: n-2 down to n-1-padding
+-                
+-                let start = max(0, n - 1 - padding)
+-                let end = n - 2
+-                if end >= start {
+-                    rightPad = Array(samples[start...end].reversed())
+-                }
+-            }
+-            
+-            let result = leftPad + samples + rightPad
+-            return MLXArray(result)
+-        }
+     }
+-
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
 index c1bcbf1..50a401c 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
@@ -454,10 +1308,11 @@ index 6c4feb5..5c51dd1 100644
          // Flow reverse pass
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 new file mode 100644
-index 0000000..5609cee
+index 0000000..5cdc87b
 --- /dev/null
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,154 @@
++import AVFoundation
 +import Foundation
 +import MLX
 +import MLXNN
@@ -519,6 +1374,94 @@ index 0000000..5609cee
 +            XCTAssertEqual(values[1], (2 / e + 3 + 5 * e) / (1 / e + 1 + e), accuracy: 1e-5)
 +            XCTAssertEqual(values[2], (2 / e + 3) / (1 / e + 2), accuracy: 1e-5)
 +            XCTAssertEqual(weights.asArray(Float.self)[2], 1 / (2 + e), accuracy: 1e-5)
++        }
++    }
++
++
++    func testLongChunkPlanPreservesTheFullOutputLength() {
++        for rate in [32_000, 40_000, 48_000] {
++            for length in [1, 51_200, 51_201, 102_500, 16_000 * 190 + 137] {
++                let plan = RVCChunkPlan(sampleCount: length, outputRate: rate)
++                var emitted = 0
++                var overlap = 0
++                for index in 0..<plan.chunkCount {
++                    let chunk = plan.chunk(at: index)
++                    XCTAssertLessThanOrEqual(chunk.source.count + chunk.leftPadding + chunk.rightPadding, 72_960)
++                    XCTAssertGreaterThanOrEqual(chunk.outputCrop.count, overlap)
++                    emitted += chunk.outputCrop.count - chunk.outputOverlap
++                    overlap = chunk.outputOverlap
++                }
++                XCTAssertEqual(overlap, 0)
++                XCTAssertEqual(emitted, length * rate / 16_000)
++            }
++        }
++    }
++
++    func testOverlapPreservesLevelAndReflectsShortInputs() {
++        let chunk = RVCChunkPlan(sampleCount: 2, outputRate: 48_000).chunk(at: 0)
++        let padded = chunk.padded([0, 1])
++        XCTAssertEqual(Array(padded[(chunk.leftPadding - 2)..<(chunk.leftPadding + 4)]), [0, 1, 0, 1, 0, 1])
++        var same = [Float](repeating: 0.5, count: 12)
++        RVCChunkPlan.crossfade(&same, with: Array(repeating: 0.5, count: 12))
++        XCTAssertTrue(same.allSatisfy { abs($0 - 0.5) < 1e-6 })
++        var next = [Float](repeating: 1, count: 12)
++        RVCChunkPlan.crossfade(&next, with: Array(repeating: 0, count: 12))
++        XCTAssertLessThan(next[0], 0.1)
++        XCTAssertGreaterThan(next[11], 0.9)
++    }
++
++    func testAudioInputStreamsAndResamplesMoreThanOneBlock() throws {
++        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: folder) }
++
++        let original = folder.appendingPathComponent("stereo.caf")
++        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
++        do {
++            let file = try AVAudioFile(forWriting: original, settings: format.settings)
++            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
++            let channels = try XCTUnwrap(buffer.floatChannelData)
++            buffer.frameLength = buffer.frameCapacity
++            for index in 0..<48_000 {
++                let value = Float(sin(2 * Double.pi * 300 * Double(index) / 48_000)) * 0.2
++                channels[0][index] = value
++                channels[1][index] = value
++            }
++            try file.write(from: buffer)
++            try file.write(from: buffer)
++        }
++        let processor = AudioProcessor.shared
++        let mono = try processor.prepareMonoInput(url: original, scratchURL: folder.appendingPathComponent("mono.caf"))
++        XCTAssertEqual(mono.processingFormat.sampleRate, 16_000)
++        XCTAssertEqual(mono.processingFormat.channelCount, 1)
++        XCTAssertEqual(Double(mono.length), 32_000, accuracy: 2)
++        let values = try processor.readMono(mono, range: 16_000..<16_160)
++        XCTAssertGreaterThan(values.map(abs).max() ?? 0, 0.1)
++    }
++
++    func testRMVPEUsesLearnedEdgeTapsAndDecodesPitchBins() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let conv = ConvTransposed2dBlock(inChannels: 1, outChannels: 1, stride: (2, 2),
++                                            padding: (1, 1), outputPadding: (1, 1))
++            conv.update(parameters: ModuleParameters.unflattened([
++                "convTranspose.weight": MLXArray.ones([1, 3, 3, 1]),
++            ]))
++            let pitchModel = RMVPE()
++            var bins = [Float](repeating: 0, count: 720)
++            bins[179] = 0.2
++            bins[180] = 0.8
++            bins[719] = 0.01
++            let (expanded, pitch) = try MLX.withError {
++                let expanded = conv(MLXArray.ones([1, 1, 1, 1]))
++                let pitch = pitchModel.decode(MLXArray(bins, [2, 360]))
++                MLX.eval(expanded, pitch)
++                return (expanded, pitch)
++            }
++            XCTAssertEqual(expanded.shape, [1, 2, 2, 1])
++            XCTAssertEqual(expanded.asArray(Float.self), [1, 1, 1, 1])
++            let expected = 10 * pow(Float(2), (1997.3794 + 179.8 * 20) / 1200)
++            XCTAssertEqual(pitch.asArray(Float.self)[0], expected, accuracy: 0.001)
++            XCTAssertEqual(pitch.asArray(Float.self)[1], 0)
 +        }
 +    }
 +
