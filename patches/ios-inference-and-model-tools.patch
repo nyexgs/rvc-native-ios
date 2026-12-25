@@ -1,0 +1,685 @@
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
+@@ -349,7 +349,37 @@
+         super.init()
+     }
+     
+-    func callAsFunction(_ x: MLXArray, f0: MLXArray, g: MLXArray? = nil) -> MLXArray {
++    static func checkedUpsample(
++        _ input: MLXArray, using layer: MLXNN.ConvTransposed1d, outputPadding: Int, device: Device
++    ) throws -> MLXArray {
++        guard input.ndim == 3, layer.weight.ndim == 3, input.shape[1] > 0,
++              input.shape[2] == layer.weight.shape[2] else {
++            throw MLXError.caught("Upsample input \(input.shape) is incompatible with weights \(layer.weight.shape).")
++        }
++
++        return try Device.withDefaultDevice(device) {
++            try MLX.withError { errors in
++                var output = MLX.convTransposed1d(
++                    input, layer.weight, stride: layer.stride, padding: layer.padding,
++                    dilation: layer.dilation, groups: layer.groups
++                )
++                try errors.check()
++                if let bias = layer.bias {
++                    output = output + bias
++                    try errors.check()
++                }
++                if outputPadding > 0 {
++                    output = padded(output, widths: [[0, 0], [0, outputPadding], [0, 0]])
++                    try errors.check()
++                }
++                MLX.eval(output)
++                try errors.check()
++                return output
++            }
++        }
++    }
++
++    func callAsFunction(_ x: MLXArray, f0: MLXArray, g: MLXArray? = nil) throws -> MLXArray {
+         // CRITICAL: MLX uses channels-last format (B, T, C)
+         // Input x is in PyTorch format (B, C, T), transpose to MLX format
+         // Python line 222-223: x = x.transpose(0, 2, 1)
+@@ -384,15 +414,15 @@
+         // Iterate through upsampling layers
+         for (i, up) in ups.enumerated() {
+             out = leakyRelu(out, negativeSlope: LRELU_SLOPE)
+-            out = up(out)
+-
+-            // Apply output_padding if needed (matches Python generators.py:240-244)
+-            if outputPaddings[i] > 0 {
+-                out = padded(out, widths: [[0,0], [0, outputPaddings[i]], [0,0]])
++            let device = Device.defaultDevice()
++            do {
++                out = try Self.checkedUpsample(out, using: up, outputPadding: outputPaddings[i], device: device)
++            } catch {
++                guard device.deviceType == .gpu else { throw error }
++                print("Generator upsample \(i) on GPU failed: \(error.localizedDescription). Retrying on CPU.")
++                MLX.Memory.clearCache()
++                out = try Self.checkedUpsample(out, using: up, outputPadding: outputPaddings[i], device: .cpu)
+             }
+-
+-            // MEMORY FIX: Force evaluation after each upsample to prevent graph accumulation
+-            MLX.eval(out)
+             if i == 0 { print("DEBUG: After up_0: shape=\(out.shape), range=[\(out.min().item(Float.self))...\(out.max().item(Float.self))]") }
+ 
+             // Add NSF Noise
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
+@@ -495,7 +495,7 @@
+         super.init()
+     }
+     
+-    public func infer(phone: MLXArray, phoneLengths: MLXArray, pitch: MLXArray?, nsff0: MLXArray?, sid: MLXArray) -> MLXArray {
++    public func infer(phone: MLXArray, phoneLengths: MLXArray, pitch: MLXArray?, nsff0: MLXArray?, sid: MLXArray) throws -> MLXArray {
+         // phone: (B, L, 768) - HuBERT features
+         // pitch: (B, L) - coarse pitch (for embedding lookup)
+         // nsff0: (B, L) - continuous F0 in Hz
+@@ -528,7 +528,7 @@
+         // Decode to audio
+         // Decoder input: z * x_mask where both are (B, C, T)
+         // Python line 128: o = self.dec(z * x_mask, nsff0, g=g)
+-        let output = dec(z * xMask, f0: nsff0 ?? MLX.zeros([phone.shape[0], phone.shape[1], 1]), g: g)
++        let output = try dec(z * xMask, f0: nsff0 ?? MLX.zeros([phone.shape[0], phone.shape[1], 1]), g: g)
+         print("DEBUG: Generator output stats: min \(output.min().item(Float.self)), max \(output.max().item(Float.self))")
+         
+         return output
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
+@@ -8,6 +8,7 @@
+     public class RVCInference: ObservableObject {
+         public static let bundle = Bundle.module
+         @Published public var status: String = "Idle"
++        public private(set) var lastInferenceError: String?
+         
+         // Callback for logging to UI
+         public var onLog: ((String) -> Void)?
+@@ -146,7 +147,17 @@
+             
+             // 2. Load Synthesizer (TextEncoder + Flow + Generator)
+             log("RVCInference: Loading Synthesizer from \(modelURL.lastPathComponent)")
+-            let modelWeights = try MLX.loadArrays(url: modelURL)
++            let modelWeights: [String: MLXArray]
++            let modelMetadata: [String: String]
++            if modelURL.pathExtension.lowercased() == "safetensors" {
++                (modelWeights, modelMetadata) = try MLX.loadArraysAndMetadata(url: modelURL)
++            } else {
++                modelWeights = try MLX.loadArrays(url: modelURL)
++                modelMetadata = [:]
++            }
++            guard modelWeights["enc_p.emb_phone.weight"]?.shape.contains(768) == true else {
++                throw MLXError.caught("This model does not use the supported 768-channel RVC v2 format.")
++            }
+ 
+             // Note: The Python conversion script already transposes all weights to MLX format
+             // No additional transposition needed here!
+@@ -157,43 +168,37 @@
+             log("RVCInference: Generator weight keys: \(decKeys.prefix(20))...")  // Show first 20
+ 
+             // Read model config for architecture parameters
+-            var detectedSR = self.modelSampleRate
++            var detectedSR = 40000
+             var detectedUpsRates = [10, 10, 2, 2]
+             var detectedKernelSizes = [16, 16, 4, 4]
+ 
+             let configURL = modelURL.deletingPathExtension().appendingPathExtension("json")
+-            if FileManager.default.fileExists(atPath: configURL.path) {
+-                log("RVCInference: Found config at \(configURL.lastPathComponent)")
+-                if let data = try? Data(contentsOf: configURL),
+-                   let json = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+-                    if json.count > 17, let sr = json[17] as? Int {
+-                        detectedSR = sr
+-                        log("RVCInference: Detected Sample Rate \(detectedSR)Hz")
+-                    }
+-                    if json.count > 12, let uArr = json[12] as? [Any] {
+-                        let u = uArr.compactMap { $0 as? Int }
+-                        if !u.isEmpty {
+-                            detectedUpsRates = u
+-                            log("RVCInference: Detected Upsample Rates \(detectedUpsRates)")
+-                        }
+-                    }
+-                    if json.count > 14, let kArr = json[14] as? [Any] {
+-                        let k = kArr.compactMap { $0 as? Int }
+-                        if !k.isEmpty {
+-                            detectedKernelSizes = k
+-                            log("RVCInference: Detected Kernel Sizes \(detectedKernelSizes)")
+-                        }
+-                    }
++            let configData = modelMetadata["rvc_config"].map { Data($0.utf8) }
++                ?? (try? Data(contentsOf: configURL))
++            let hasConfig = configData != nil
++            if let configData {
++                guard let config = try JSONSerialization.jsonObject(with: configData) as? [Any],
++                      config.count > 17,
++                      let rates = config[12] as? [Int], rates.count == 4,
++                      rates.allSatisfy({ (1...32).contains($0) }),
++                      let kernels = config[14] as? [Int], kernels.count == 4,
++                      kernels.allSatisfy({ (1...64).contains($0) }),
++                      let sr = config[17] as? Int, sr == rates.reduce(1, *) * 100 else {
++                    throw MLXError.caught("The model has an unsupported sample rate or generator configuration.")
+                 }
+-            } else {
+-                log("RVCInference: No config JSON found, detecting from weights...")
++                detectedUpsRates = rates
++                detectedKernelSizes = kernels
++                detectedSR = sr
+             }
+ 
+             // CRITICAL: Detect/verify kernel sizes from actual weight shapes
+             // This ensures we use correct architecture even if JSON is missing or wrong
+             for i in 0..<4 {
+                 let upKey = "dec.up_\(i).weight"
+-                if let upWeight = modelWeights[upKey] {
++                if let upWeight = modelWeights[upKey] ?? modelWeights["dec.ups.\(i).weight"] {
++                    guard upWeight.ndim == 3, (1...64).contains(upWeight.shape[1]) else {
++                        throw MLXError.caught("Invalid generator weights for upsample stage \(i).")
++                    }
+                     // Weight shape is (Out, K, In) in MLX format
+                     let detectedK = upWeight.shape[1]
+                     if detectedK != detectedKernelSizes[i] {
+@@ -205,7 +210,7 @@
+                         // kernel=20 typically means stride=10
+                         // kernel=16 typically means stride=10 (original 32kHz models)
+                         // kernel=4 typically means stride=2
+-                        if i < 2 {  // Only adjust first two layers (which vary more)
++                        if !hasConfig && i < 2 {  // Only adjust first two layers (which vary more)
+                             let inferredStride: Int
+                             switch detectedK {
+                             case 24: inferredStride = 12
+@@ -221,6 +226,12 @@
+                     }
+                 }
+             }
++            if !hasConfig {
++                detectedSR = detectedUpsRates.reduce(1, *) * 100
++            }
++            guard zip(detectedUpsRates, detectedKernelSizes).allSatisfy({ $0.0 <= $0.1 }) else {
++                throw MLXError.caught("The model's generator rates and kernel widths are incompatible.")
++            }
+             log("RVCInference: Final architecture - upsampleRates=\(detectedUpsRates), kernelSizes=\(detectedKernelSizes), sampleRate=\(detectedSR)")
+ 
+             // Initialize Synthesizer with architecture from config
+@@ -599,6 +610,7 @@
+             indexRate: Float = 0.75,       // Feature retrieval blend
+             volumeEnvelope: Float = 1.0
+         ) async {
++            lastInferenceError = nil
+             do {
+                 DispatchQueue.main.async { self.status = "Loading Audio..." }
+                 
+@@ -607,6 +619,9 @@
+                 // audioArray: [TotalSamples]
+                 
+                 let totalSamples = audioArray.size
++                guard totalSamples > 0 else {
++                    throw MLXError.caught("The input audio has no samples.")
++                }
+                 log("RVCInference: Processing \(totalSamples) samples (\(Float(totalSamples)/16000.0)s at 16kHz)")
+                 
+                 DispatchQueue.main.async { self.status = "Processing..." }
+@@ -643,6 +658,10 @@
+                 let outputRatio: Float = Float(self.modelSampleRate) / 16000.0
+                 let cropSamples = Int(Float(padSamples) * outputRatio)
+                 
++                guard outputPadded.ndim == 3, outputPadded.shape[0] == 1,
++                      outputPadded.shape[2] == 1, outputPadded.shape[1] > 0 else {
++                    throw MLXError.caught("The synthesizer returned invalid audio dimensions: \(outputPadded.shape).")
++                }
+                 let outputLen = outputPadded.shape[1]
+                 let coreStart = cropSamples
+                 let coreEnd = outputLen - cropSamples
+@@ -672,6 +691,7 @@
+                 DispatchQueue.main.async { self.status = "Done!" }
+                 
+             } catch {
++                lastInferenceError = error.localizedDescription
+                 log("RVCInference Error: \(error)")
+                 DispatchQueue.main.async { self.status = "Error: \(error.localizedDescription)" }
+             }
+@@ -833,6 +853,9 @@
+             
+             // 5. Sync lengths
+             let p_len_val = min(phone.shape[1], f0Hz.shape[1])
++            guard p_len_val > 0 else {
++                throw MLXError.caught("The input audio is too short for voice conversion.")
++            }
+             phone = phone[0..., 0..<p_len_val, 0...]
+             let nsff0 = f0Hz[0..., 0..<p_len_val].expandedDimensions(axis: 2)
+             let pitchFinal = pitchBuckets[0..., 0..<p_len_val]
+@@ -873,7 +896,7 @@
+ 
+             log("DEBUG: Before Synthesizer - phone: \(phone.shape), pitch: \(pitchFinal.shape), nsff0: \(nsff0.shape)")
+ 
+-            let audioOut = synthesizer.infer(
++            let audioOut = try synthesizer.infer(
+                 phone: phone,
+                 phoneLengths: phoneLengths,
+                 pitch: pitchFinal,
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/PthConverter.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/PthConverter.swift
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/PthConverter.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/PthConverter.swift
+@@ -19,7 +19,7 @@
+     /// - Parameter copyIndexTo: Optional directory to copy any found .index files to.
+     /// - Parameter progress: Closure to report progress (0.0 to 1.0) and status message.
+     /// - Returns: A dictionary of [String: MLXArray] ready to be saved or used.
+-    public func convert(url: URL, copyIndexTo: URL? = nil, progress: (@Sendable (Double, String) -> Void)? = nil) throws -> [String: MLXArray] {
++    public func convert(url: URL, copyIndexTo: URL? = nil, configurationOnly: Bool = false, progress: (@Sendable (Double, String) -> Void)? = nil) throws -> [String: MLXArray] {
+         // 1. Unzip to temp
+         progress?(0.05, "Extracting archive...")
+         let fm = FileManager.default
+@@ -146,6 +146,17 @@
+              throw PthConversionError.invalidStateDict
+         }
+         
++        if let directory = copyIndexTo, let config = stateDict["config"] as? [Any],
++           config.count > 17, JSONSerialization.isValidJSONObject(config) {
++            let configURL = directory.appendingPathComponent(url.deletingPathExtension().lastPathComponent)
++                .appendingPathExtension("json")
++            let configData = try JSONSerialization.data(withJSONObject: config)
++            try configData.write(to: configURL, options: .atomic)
++        }
++        if configurationOnly {
++            return [:]
++        }
++
+         // Check for nested state dict (checkpoint)
+         if let nested = stateDict["weight"] as? [String: Any] {
+             print("Found 'weight' key, using inner dict.")
+diff --git a/Demos/iOS/RVCNative/RVCNative/ContentView.swift b/Demos/iOS/RVCNative/RVCNative/ContentView.swift
+--- a/Demos/iOS/RVCNative/RVCNative/ContentView.swift
++++ b/Demos/iOS/RVCNative/RVCNative/ContentView.swift
+@@ -25,6 +25,8 @@
+     @State private var volumeEnvelope: Float = 1.0
+ 
+     @State private var isModelLoaded: Bool = false
++    @State private var isLoadingModel = false
++    @State private var showingModelMerge = false
+ 
+     @StateObject private var inferenceEngine = RVCInference()
+     @StateObject private var audioRecorder = AudioRecorder()
+@@ -138,6 +140,11 @@
+                 Text("Are you sure you want to delete \"\(name)\"? This will permanently remove the model file.")
+             }
+         }
++        .sheet(isPresented: $showingModelMerge) {
++            RVCModelMergeView(models: importedModels.compactMap { name in
++                importedModelURL(name: name).map { RVCModelMergeView.Model(name: name, url: $0) }
++            })
++        }
+         .sheet(isPresented: $showingSettings) {
+             SettingsView()
+         }
+@@ -235,6 +242,11 @@
+             audioRecorder: audioRecorder,
+             inputPlayer: inputPlayer,
+             stockAudioURL: stockAudioURL,
++            selectedModelName: selectedModel,
++            modelNames: importedModels,
++            isModelSelectionDisabled: isConverting || isLoadingModel,
++            onSelectModel: { loadModel(name: $0, isImported: true) },
++            onMergeModels: { showingModelMerge = true },
+             onStartInference: {
+                 await startInference()
+             }
+@@ -384,8 +396,6 @@
+         if selectedModel == "Select Model" {
+             if !importedModels.isEmpty {
+                 loadModel(name: importedModels[0], isImported: true)
+-            } else {
+-                loadModel(name: "Coder")
+             }
+         }
+ 
+@@ -598,7 +608,15 @@
+             .sorted()
+     }
+ 
++    private func importedModelURL(name: String) -> URL? {
++        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++        return ["safetensors", "npz"].lazy
++            .map { directory.appendingPathComponent(name).appendingPathExtension($0) }
++            .first { FileManager.default.fileExists(atPath: $0.path) }
++    }
++
+     func loadModel(name: String, isImported: Bool = false) {
++        guard !isConverting, !isLoadingModel else { return }
+         log("loadModel called for \(name)")
+         selectedModel = name
+         isModelLoaded = false
+@@ -621,11 +639,7 @@
+         var modelUrl: URL?
+ 
+         if isImported {
+-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+-            let safe = docs.appendingPathComponent("\(name).safetensors")
+-            let npz = docs.appendingPathComponent("\(name).npz")
+-            if FileManager.default.fileExists(atPath: safe.path) { modelUrl = safe }
+-            else if FileManager.default.fileExists(atPath: npz.path) { modelUrl = npz }
++            modelUrl = importedModelURL(name: name)
+         } else {
+             modelUrl = RVCInference.bundle.url(forResource: filename, withExtension: "safetensors")
+                 ?? RVCInference.bundle.url(forResource: filename, withExtension: "safetensors", subdirectory: "Assets")
+@@ -695,8 +709,19 @@
+             }
+         }
+ 
++        isLoadingModel = true
+         Task {
++            defer { isLoadingModel = false }
+             do {
++                if isImported {
++                    let directory = url.deletingLastPathComponent()
++                    let base = url.deletingPathExtension()
++                    if !FileManager.default.fileExists(atPath: base.appendingPathExtension("json").path),
++                       let source = ["pth", "zip"].lazy.map({ base.appendingPathExtension($0) })
++                        .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
++                        _ = try? PthConverter.shared.convert(url: source, copyIndexTo: directory, configurationOnly: true)
++                    }
++                }
+                 log("Starting loadWeights task...")
+                 try await inferenceEngine.loadWeights(hubertURL: hubertURL, modelURL: url, rmvpeURL: rmvpeURL)
+                 log("loadWeights success")
+@@ -732,6 +757,7 @@
+     }
+ 
+     func startInference() async {
++        guard !isConverting, !isLoadingModel else { return }
+         guard let input = inputURL ?? stockAudioURL else {
+             statusMessage = "No audio file selected"
+             return
+@@ -755,7 +781,7 @@
+ 
+         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+         let timestamp = Int(Date().timeIntervalSince1970)
+-        let outputPath = docs.appendingPathComponent("converted_\(timestamp).wav")
++        let outputPath = docs.appendingPathComponent("converted_\(timestamp)_\(UUID().uuidString).wav")
+ 
+         // Load original waveform
+         if originalWaveform.isEmpty {
+@@ -786,7 +812,7 @@
+                 isConverting = false
+                 statusMessage = "Conversion failed - no output file"
+                 alertTitle = "Conversion Failed"
+-                alertMessage = "The output file was not created. Check System logs for details."
++                alertMessage = inferenceEngine.lastInferenceError ?? "The output file was not created. Check System logs for details."
+                 showAlert = true
+             }
+             log("ERROR: Output file does not exist at \(outputPath.path)")
+@@ -886,3 +912,81 @@
+ #Preview {
+     ContentView()
+ }
++
++
++private struct RVCModelMergeView: View {
++    struct Model {
++        let name: String
++        let url: URL
++    }
++
++    let models: [Model]
++    @Environment(\.dismiss) private var dismiss
++    @State private var first = 0
++    @State private var second = 1
++    @State private var secondWeight = 0.5
++    @State private var isMerging = false
++    @State private var output: URL?
++    @State private var errorMessage: String?
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                Section("Models") {
++                    Picker("Model A", selection: $first) { modelOptions }
++                    Picker("Model B", selection: $second) { modelOptions }
++                    LabeledContent("Model B weight", value: secondWeight.formatted(.percent.precision(.fractionLength(0))))
++                    Slider(value: $secondWeight, in: 0...1, step: 0.05)
++                }
++                .disabled(isMerging)
++
++                Section {
++                    Button(isMerging ? "Merging…" : "Merge Models") { merge() }
++                        .disabled(isMerging || first == second || models.count < 2)
++                    if let output {
++                        ShareLink(item: output) {
++                            Label("Save or Share Model", systemImage: "square.and.arrow.up")
++                        }
++                    }
++                    if let errorMessage {
++                        Text(errorMessage).foregroundStyle(.red)
++                    }
++                } footer: {
++                    Text("Merge compatible RVC v2 models. The result is a .safetensors file. Choose Save to Files in the share sheet.")
++                }
++            }
++            .navigationTitle("Model Merge")
++            .toolbar {
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("Done") { dismiss() }.disabled(isMerging)
++                }
++            }
++        }
++    }
++
++    private var modelOptions: some View {
++        ForEach(models.indices, id: \.self) { i in
++            Text(models[i].name).tag(i)
++        }
++    }
++
++    private func merge() {
++        let firstURL = models[first].url
++        let secondURL = models[second].url
++        let weight = Float(secondWeight)
++        isMerging = true
++        output = nil
++        errorMessage = nil
++
++        Task {
++            defer { isMerging = false }
++            do {
++                output = try await Task.detached(priority: .userInitiated) {
++                    try RVCModelMerger.merge(firstURL, secondURL, secondWeight: weight)
++                }.value
++            } catch {
++                errorMessage = error.localizedDescription
++            }
++        }
++    }
++}
+diff --git a/Demos/iOS/RVCNative/RVCNative/Views/Tabs/LabTabView.swift b/Demos/iOS/RVCNative/RVCNative/Views/Tabs/LabTabView.swift
+--- a/Demos/iOS/RVCNative/RVCNative/Views/Tabs/LabTabView.swift
++++ b/Demos/iOS/RVCNative/RVCNative/Views/Tabs/LabTabView.swift
+@@ -37,6 +37,11 @@
+     let stockAudioURL: URL?
+ 
+     // Callbacks
++    let selectedModelName: String
++    let modelNames: [String]
++    let isModelSelectionDisabled: Bool
++    var onSelectModel: (String) -> Void
++    var onMergeModels: () -> Void
+     var onStartInference: () async -> Void
+ 
+     // Theme
+@@ -51,6 +56,7 @@
+         ScrollView {
+             VStack(spacing: 20) {
+                 headerView
++                modelControls
+                 volumeControlView
+                 advancedSettingsView
+                 audioInputControlView
+@@ -78,6 +84,37 @@
+         }
+     }
+ 
++    private var modelControls: some View {
++        HStack {
++            Menu {
++                ForEach(modelNames, id: \.self) { name in
++                    Button {
++                        onSelectModel(name)
++                    } label: {
++                        if name == selectedModelName {
++                            Label(name, systemImage: "checkmark")
++                        } else {
++                            Text(name)
++                        }
++                    }
++                }
++                Button("Import Model…", systemImage: "plus") { activeImport = .model }
++            } label: {
++                Label(selectedModelName, systemImage: "person.crop.circle")
++            }
++            .accessibilityIdentifier("voice-model-picker")
++
++            Spacer()
++            Button("Merge Models", systemImage: "point.3.connected.trianglepath.dotted") {
++                onMergeModels()
++            }
++            .disabled(modelNames.count < 2)
++        }
++        .padding()
++        .glassEffect(in: RoundedRectangle(cornerRadius: 16))
++        .disabled(isModelSelectionDisabled)
++    }
++
+     // MARK: - Volume Control
+ 
+     private var volumeControlView: some View {
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModelMerger.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModelMerger.swift
+new file mode 100644
+--- /dev/null
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModelMerger.swift
+@@ -0,0 +1,68 @@
++import Foundation
++import MLX
++
++public enum RVCModelMerger {
++    public static func merge(_ first: URL, _ second: URL, secondWeight: Float) throws -> URL {
++        guard (0...1).contains(secondWeight), first.standardizedFileURL != second.standardizedFileURL else {
++            throw MLXError.caught("Choose two different models and a blend from 0 to 100%.")
++        }
++
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        let output = directory.appendingPathComponent("Merged RVC Model.safetensors")
++        do {
++            try Device.withDefaultDevice(.cpu) {
++                let (a, configA) = try readModel(first)
++                let (b, configB) = try readModel(second)
++                guard configA == configB, Set(a.keys) == Set(b.keys),
++                      a["enc_p.emb_phone.weight"]?.shape.contains(768) == true else {
++                    throw MLXError.caught("The models must use the same RVC v2 architecture and sample rate.")
++                }
++
++                var merged: [String: MLXArray] = [:]
++                for (name, lhs) in a {
++                    guard let rhs = b[name], lhs.shape == rhs.shape,
++                          lhs.dtype.isFloatingPoint, rhs.dtype.isFloatingPoint else {
++                        throw MLXError.caught("Incompatible model tensor: \(name).")
++                    }
++                    merged[name] = try MLX.withError { errors in
++                        let blend = lhs.asType(.float32) * (1 - secondWeight) + rhs.asType(.float32) * secondWeight
++                        try errors.check()
++                        MLX.eval(blend)
++                        try errors.check()
++                        return blend
++                    }
++                }
++                try MLX.save(arrays: merged, metadata: ["rvc_config": configA], url: output, stream: .cpu)
++            }
++            return output
++        } catch {
++            try? FileManager.default.removeItem(at: directory)
++            throw error
++        }
++    }
++
++    private static func readModel(_ url: URL) throws -> ([String: MLXArray], String) {
++        let arrays: [String: MLXArray]
++        let metadata: [String: String]
++        if url.pathExtension.lowercased() == "safetensors" {
++            (arrays, metadata) = try MLX.loadArraysAndMetadata(url: url)
++        } else {
++            arrays = try MLX.loadArrays(url: url)
++            metadata = [:]
++        }
++
++        let configuration = metadata["rvc_config"].map { Data($0.utf8) }
++            ?? (try? Data(contentsOf: url.deletingPathExtension().appendingPathExtension("json")))
++        guard let configuration,
++              let values = try JSONSerialization.jsonObject(with: configuration) as? [Any],
++              values.count > 17,
++              let rates = values[12] as? [Int], rates.count == 4,
++              rates.allSatisfy({ (1...32).contains($0) }),
++              let sampleRate = values[17] as? Int, sampleRate == rates.reduce(1, *) * 100 else {
++            throw MLXError.caught("Missing architecture for \(url.lastPathComponent). Import its original .pth file and select it first.")
++        }
++        let canonical = try JSONSerialization.data(withJSONObject: values, options: .sortedKeys)
++        return (arrays, String(decoding: canonical, as: UTF8.self))
++    }
++}
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/ConversionRegressionTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/ConversionRegressionTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/ConversionRegressionTests.swift
+@@ -0,0 +1,55 @@
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++@testable import RVCNativeFeature
++
++final class ConversionRegressionTests: XCTestCase {
++    func testCPUUpsampleProducesExpectedSamplesAndPadding() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let layer = ConvTransposed1d(inputChannels: 1, outputChannels: 1, kernelSize: 2, stride: 2, bias: false)
++            layer.update(parameters: ModuleParameters.unflattened([
++                "weight": MLXArray([Float(1), 2], [1, 2, 1])
++            ]))
++            let x = MLXArray([Float(3), 4], [1, 2, 1])
++
++            let y = try Generator.checkedUpsample(x, using: layer, outputPadding: 1, device: .cpu)
++
++            XCTAssertEqual(y.shape, [1, 5, 1])
++            XCTAssertEqual(y.asArray(Float.self), [3, 6, 4, 8, 0])
++        }
++    }
++
++    func testUpsampleRejectsMismatchedChannelsWithoutTrapping() {
++        Device.withDefaultDevice(.cpu) {
++            let layer = ConvTransposed1d(inputChannels: 2, outputChannels: 1, kernelSize: 2)
++            let x = MLXArray([Float(1), 2], [1, 2, 1])
++
++            XCTAssertThrowsError(try Generator.checkedUpsample(x, using: layer, outputPadding: 0, device: .cpu))
++        }
++    }
++
++    func testMergeWeightsAndPreservesMetadata() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++            defer { try? FileManager.default.removeItem(at: directory) }
++
++            let a = directory.appendingPathComponent("first.safetensors")
++            let b = directory.appendingPathComponent("second.safetensors")
++            let key = "enc_p.emb_phone.weight"
++            let config = "[1,1,192,192,768,2,6,3,0,1,[3,7,11],[[1,3,5]],[10,10,2,2],512,[16,16,4,4],1,256,40000]"
++            try MLX.save(arrays: [key: MLX.full([1, 768], values: MLXArray(Float(2)))],
++                         metadata: ["rvc_config": config], url: a, stream: .cpu)
++            try MLX.save(arrays: [key: MLX.full([1, 768], values: MLXArray(Float(6)))],
++                         metadata: ["rvc_config": config], url: b, stream: .cpu)
++
++            let result = try RVCModelMerger.merge(a, b, secondWeight: 0.25)
++            defer { try? FileManager.default.removeItem(at: result.deletingLastPathComponent()) }
++            let (arrays, metadata) = try MLX.loadArraysAndMetadata(url: result)
++
++            XCTAssertEqual(metadata["rvc_config"], config)
++            XCTAssertEqual(try XCTUnwrap(arrays[key]).asArray(Float.self), Array(repeating: 3, count: 768))
++        }
++    }
++}
