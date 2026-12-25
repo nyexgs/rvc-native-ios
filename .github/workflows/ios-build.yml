@@ -115,12 +115,12 @@ jobs:
         working-directory: upstream/Demos/iOS/RVCNative
         env:
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          ASC_CREDENTIALS: ${{ secrets.ASC_CREDENTIALS }}
+          ASC_CREDENTIALS: ${{ secrets.RVC_ASC_CREDENTIALS }}
         shell: bash
         run: |
           set -euo pipefail
           : "${TEAM_ID:?Set APPLE_TEAM_ID in this repository}"
-          : "${ASC_CREDENTIALS:?Set ASC_CREDENTIALS in this repository}"
+          : "${ASC_CREDENTIALS:?Set RVC_ASC_CREDENTIALS in this repository}"
           umask 077
           key="$RUNNER_TEMP/RVCNativeSigningKey.p8"
           trap 'rm -f "$key"' EXIT
