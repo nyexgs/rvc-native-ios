@@ -397,7 +397,7 @@ index db51362..fd3cfe4 100644
  }
  
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
-index 59bcf51..913fa3d 100644
+index 59bcf51..df2a1c8 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
 @@ -184,17 +184,14 @@ class Encoder: Module {
@@ -470,8 +470,15 @@ index 59bcf51..913fa3d 100644
          return decOut
      }
  }
-@@ -417,13 +405,7 @@ class PyTorchGRU: Module {
+@@ -414,16 +402,14 @@ class PyTorchGRU: Module {
+         // Initialize hidden state
+         var h = MLX.zeros([B, H])
+         
++        var projected = matmul(x, weight_ih.T)
++        if let bias_ih { projected = projected + bias_ih }
++        MLX.eval(projected)
          var outputs: [MLXArray] = []
++        outputs.reserveCapacity(L)
          
          for t in 0..<L {
 -            let x_t = x[0..., t, 0...]  // [B, D]
@@ -485,7 +492,7 @@ index 59bcf51..913fa3d 100644
              
              // Hidden projection: [B, 3*H]
              var gh = matmul(h, weight_hh.T)
-@@ -452,6 +434,7 @@ class PyTorchGRU: Module {
+@@ -452,6 +438,7 @@ class PyTorchGRU: Module {
              // New hidden state
              h = (1 - z_t) * n_t + z_t * h
              
@@ -493,7 +500,7 @@ index 59bcf51..913fa3d 100644
              outputs.append(h)
          }
          
-@@ -581,11 +564,9 @@ class RMVPE: Module {
+@@ -581,11 +568,9 @@ class RMVPE: Module {
          var x = mel
          
          x = unet(x) // [N, T, n_mels, 16]
@@ -505,7 +512,7 @@ index 59bcf51..913fa3d 100644
          
          // Reshape for GRU: [N, T, n_mels * 3]
          // CRITICAL: Transpose to [N, T, 3, n_mels] BEFORE flattening to match Python!
-@@ -597,10 +578,8 @@ class RMVPE: Module {
+@@ -597,10 +582,8 @@ class RMVPE: Module {
          x = x.reshaped([B, T, -1])
          
          x = bigru(x) // [N, T, 512]
@@ -516,7 +523,7 @@ index 59bcf51..913fa3d 100644
          
          x = dropout(x)
          x = sigmoid(x)
-@@ -618,95 +597,25 @@ class RMVPE: Module {
+@@ -618,95 +601,25 @@ class RMVPE: Module {
          /// 2. Correct F0 formula: f0 = 10 * 2^(cents/1200)
          /// This reduced cents prediction error from 349.7 to 1.5 cents!
  
@@ -625,7 +632,7 @@ index 59bcf51..913fa3d 100644
          
          // Model expects [1, T, n_mels, 1]
          // mel: [128, T]
-@@ -727,11 +636,9 @@ class RMVPE: Module {
+@@ -727,11 +640,9 @@ class RMVPE: Module {
          
          // [128, T_padded] -> [T_padded, 128] -> [1, T_padded, 128, 1]
          let melInput = melPadded.transposed().expandedDimensions(axis: 0).expandedDimensions(axis: -1)
@@ -637,7 +644,7 @@ index 59bcf51..913fa3d 100644
          
          // Take only original n_frames
          let hiddenTrimmed = hidden[0..., 0..<nFrames, 0...]
-@@ -739,16 +646,9 @@ class RMVPE: Module {
+@@ -739,16 +650,9 @@ class RMVPE: Module {
          // Decode
          let f0 = self.decode(hiddenTrimmed, thred: thred) // [T, 1]
          
@@ -654,7 +661,7 @@ index 59bcf51..913fa3d 100644
  
          return f0_batched
      }
-@@ -832,15 +732,6 @@ class MelSpectrogram {
+@@ -832,15 +736,6 @@ class MelSpectrogram {
          return MLXArray(filterbank_data, [n_mels, n_freqs])
      }
      
@@ -670,7 +677,7 @@ index 59bcf51..913fa3d 100644
      func create_window() -> MLXArray {
          var win: [Float] = []
          for i in 0..<win_length {
-@@ -851,7 +742,6 @@ class MelSpectrogram {
+@@ -851,7 +746,6 @@ class MelSpectrogram {
      }
      
      func callAsFunction(_ audio: MLXArray) -> MLXArray {
@@ -678,7 +685,7 @@ index 59bcf51..913fa3d 100644
          // audio: [T]
          if mel_filterbank == nil { mel_filterbank = create_mel_filterbank() }
          if window == nil { window = create_window() }
-@@ -870,8 +760,6 @@ class MelSpectrogram {
+@@ -870,8 +764,6 @@ class MelSpectrogram {
          
          let audio_padded = concatenated([leftPad, audio, rightPad], axis: 0)
          
@@ -687,7 +694,7 @@ index 59bcf51..913fa3d 100644
          
          let len_p = audio_padded.shape[0]
          let num_frames = 1 + (len_p - n_fft) / hop_length
-@@ -885,8 +773,6 @@ class MelSpectrogram {
+@@ -885,8 +777,6 @@ class MelSpectrogram {
          
          let win = window!
          let frames_w = frames * win
@@ -696,7 +703,7 @@ index 59bcf51..913fa3d 100644
          
          // FFT
          // Using MLXFFT.rfft
-@@ -894,25 +780,11 @@ class MelSpectrogram {
+@@ -894,25 +784,11 @@ class MelSpectrogram {
          
          // Magnitude
          let magnitude = abs(spectrum)
