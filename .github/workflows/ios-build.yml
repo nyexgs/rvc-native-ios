@@ -3,7 +3,7 @@ name: RVCNative iOS build
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/ios-build.yml', 'patches/ios-inference-and-model-tools.patch']
+    paths: ['.github/workflows/ios-build.yml', 'patches/ios-inference-and-model-tools.patch', 'patches/ios-voice-quality.patch']
   workflow_dispatch:
     inputs:
       publish_internal:
@@ -47,6 +47,8 @@ jobs:
           git -C upstream checkout --detach FETCH_HEAD
           git -C upstream apply --check "$GITHUB_WORKSPACE/patches/ios-inference-and-model-tools.patch"
           git -C upstream apply "$GITHUB_WORKSPACE/patches/ios-inference-and-model-tools.patch"
+          git -C upstream apply --check "$GITHUB_WORKSPACE/patches/ios-voice-quality.patch"
+          git -C upstream apply "$GITHUB_WORKSPACE/patches/ios-voice-quality.patch"
           mlx_path=Demos/iOS/RVCNative/Vendor/mlx-swift
           mlx_revision=$(git -C upstream rev-parse "HEAD:$mlx_path")
           git clone --recurse-submodules https://github.com/ml-explore/mlx-swift.git upstream/$mlx_path
@@ -99,10 +101,16 @@ jobs:
                   )
               icon.save(icon_path)
           PY
-      - name: Test upsample and model merge on Apple Silicon
+      - name: Test inference quality and model tools on Apple Silicon
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_internal }}
         working-directory: upstream/Demos/iOS/RVCNative/RVCNativePackage
-        run: swift test --filter ConversionRegressionTests
+        shell: bash
+        run: |
+          test_log="$RUNNER_TEMP/rvc-regression.log"
+          status=0
+          swift test --filter 'ConversionRegressionTests|VoiceQualityTests' > "$test_log" 2>&1 || status=$?
+          tail -n 120 "$test_log"
+          exit "$status"
       - name: Build the iOS device target without signing
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_internal }}
         working-directory: upstream/Demos/iOS/RVCNative
