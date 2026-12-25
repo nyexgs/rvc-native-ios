@@ -1,4 +1,4 @@
-name: Verify TestFlight build 27
+name: Verify current TestFlight build
 on:
   push:
     branches: [testflight/verify-build-27]
@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Verify build 27 and resume internal distribution
+      - name: Verify build 29 and resume internal distribution
         env:
           ASC_CREDENTIALS: ${{ secrets.RVC_ASC_CREDENTIALS }}
         run: |
@@ -29,7 +29,7 @@ jobs:
           jq -er '.private_key' <<< "$ASC_CREDENTIALS" > "$key"
           unset ASC_CREDENTIALS
           python -m pip -q install 'PyJWT[crypto]==2.10.1'
-          python - "$key" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "27" <<'PY'
+          python - "$key" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "29" <<'PY'
           import json
           import sys
           import time
