@@ -1,5 +1,5 @@
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-index 38228a4..01f5cfc 100644
+index e5a4b34..0ebe2ab 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
 @@ -7,66 +7,83 @@ import MLXNN
@@ -215,7 +215,7 @@ index 38228a4..01f5cfc 100644
      
      /// Calculate RMS using Conv1d to match Librosa/Python implementation
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
-index dc5dc8e..000c3d6 100644
+index 5da438c..7ac124c 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
 @@ -361,6 +361,58 @@ public class HubertModel: Module {
@@ -278,7 +278,7 @@ index dc5dc8e..000c3d6 100644
          var x = feature_extractor(inputValues)
          x = feature_projection(x)
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift
-index f851bed..62f95a8 100644
+index db51362..fd3cfe4 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/IndexManager.swift
 @@ -7,8 +7,7 @@ import MLXNN
@@ -397,7 +397,7 @@ index f851bed..62f95a8 100644
  }
  
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
-index b4ba3aa..6c4bf87 100644
+index 59bcf51..913fa3d 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RMVPE.swift
 @@ -184,17 +184,14 @@ class Encoder: Module {
@@ -793,7 +793,7 @@ index 0000000..38e24fa
 +    }
 +}
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
-index a097f9b..9c2febe 100644
+index 9235536..9c2febe 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 @@ -1,5 +1,6 @@
@@ -1316,7 +1316,7 @@ index a097f9b..9c2febe 100644
              // 6. Synthesizer Inference
              guard let synthesizer = synthesizer else {
                  throw NSError(domain: "RVCInference", code: 1, userInfo: [NSLocalizedDescriptionKey: "Synthesizer missing"])
-@@ -1000,45 +886,4 @@ import MLXNN
+@@ -1000,44 +886,4 @@ import MLXNN
              return MLXArray(resultFloat)
          }
          
@@ -1361,9 +1361,8 @@ index a097f9b..9c2febe 100644
 -            return MLXArray(result)
 -        }
      }
--
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
-index c1bcbf1..50a401c 100644
+index c46f050..ba26fe7 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCModel.swift
 @@ -344,7 +344,7 @@ class Generator: Module {
@@ -1376,7 +1375,7 @@ index c1bcbf1..50a401c 100644
          super.init()
      }
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
-index 6c4feb5..5c51dd1 100644
+index 1323967..4f374f1 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/Synthesizer.swift
 @@ -40,6 +40,8 @@ class MultiHeadAttention: Module {
