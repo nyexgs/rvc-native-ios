@@ -1,0 +1,353 @@
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
+index e5a4b34..c80bffd 100644
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
+@@ -114,15 +114,28 @@ final class AudioProcessor: @unchecked Sendable {
+         let targetBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: targetFrameCount)!
+         var error: NSError? = nil
+         
+-        struct BufferWrapper: @unchecked Sendable {
+-            let buffer: AVAudioPCMBuffer
++        final class BufferSource: @unchecked Sendable {
++            private let lock = NSLock()
++            private var buffer: AVAudioPCMBuffer?
++
++            init(_ buffer: AVAudioPCMBuffer) {
++                self.buffer = buffer
++            }
++
++            func takeBuffer() -> AVAudioPCMBuffer? {
++                lock.withLock {
++                    let next = buffer
++                    buffer = nil
++                    return next
++                }
++            }
+         }
+-        let wrapper = BufferWrapper(buffer: buffer)
+-        
+-        // AVAudioConverterInputBlock
+-        let inputBlock: AVAudioConverterInputBlock = { inNumPackets, outStatus in
+-            outStatus.pointee = .haveData
+-            return wrapper.buffer
++        let source = BufferSource(buffer)
++
++        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
++            let next = source.takeBuffer()
++            outStatus.pointee = next == nil ? .endOfStream : .haveData
++            return next
+         }
+         
+         converter.convert(to: targetBuffer, error: &error, withInputFrom: inputBlock)
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
+index 5da438c..7ac124c 100644
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/HubertModel.swift
+@@ -361,6 +361,58 @@ public class HubertModel: Module {
+         super.init()
+     }
+     
++    func loadContentVecWeights(_ weights: [String: MLXArray]) throws {
++        try MLX.withError { errors in
++            var params: [String: MLXArray] = [:]
++            for (storedKey, value) in weights {
++                var key = storedKey.hasPrefix("hubert.") ? String(storedKey.dropFirst(7)) : storedKey
++                for (oldPrefix, newPrefix) in [
++                    ("encoder.layers.", "encoder.l"),
++                    ("feature_extractor.conv_layers.", "feature_extractor.l")
++                ] where key.hasPrefix(oldPrefix) {
++                    key = newPrefix + String(key.dropFirst(oldPrefix.count))
++                }
++                params[key] = value
++            }
++
++            let position = "encoder.pos_conv_embed.conv"
++            let expected = encoder.pos_conv_embed.conv.weight.shape
++            let torchLayout = [expected[0], expected[2], expected[1]]
++            func convolutionLayout(_ weight: MLXArray) throws -> MLXArray {
++                if weight.shape == expected { return weight }
++                if weight.shape == torchLayout { return weight.transposed(axes: [0, 2, 1]) }
++                throw MLXError.caught("Unsupported ContentVec positional convolution shape: \(weight.shape).")
++            }
++
++            if let weight = params[position + ".weight"] {
++                params[position + ".weight"] = try convolutionLayout(weight)
++            } else {
++                let g = params[position + ".weight_g"] ?? params[position + ".parametrizations.weight.original0"]
++                let v = params[position + ".weight_v"] ?? params[position + ".parametrizations.weight.original1"]
++                guard let g, let v, g.size == expected[1] else {
++                    throw MLXError.caught("ContentVec positional convolution weights are missing.")
++                }
++                let kernel = try convolutionLayout(v).asType(.float32)
++                let norm = sqrt((kernel * kernel).sum(axes: [0, 2], keepDims: true))
++                let scale = g.asType(.float32).reshaped([1, expected[1], 1])
++                params[position + ".weight"] = kernel * (scale / maximum(norm, 1e-12))
++            }
++
++            let required = parameters().flattened().filter { !$0.0.hasPrefix("final_proj.") }
++            let incompatible: [String] = required.compactMap { key, expectedWeight in
++                params[key]?.shape == expectedWeight.shape ? nil : key
++            }.sorted()
++            guard incompatible.isEmpty else {
++                throw MLXError.caught("ContentVec has missing or mismatched tensors: \(incompatible.prefix(6).joined(separator: ", ")).")
++            }
++
++            try errors.check()
++            update(parameters: ModuleParameters.unflattened(params))
++            train(false)
++            try errors.check()
++        }
++    }
++
+     public func callAsFunction(_ inputValues: MLXArray) -> MLXArray {
+         var x = feature_extractor(inputValues)
+         x = feature_projection(x)
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
+index 9235536..a2e88d0 100644
+--- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
+@@ -90,61 +90,11 @@ import MLXNN
+             log("RVCInference: Loading Hubert from \(hubertURL.lastPathComponent)")
+             let hubertWeights = try MLX.loadArrays(url: hubertURL)
+             
+-            self.hubertModel = HubertModel(config: HubertConfig())
+-            var newParams: [String: MLXArray] = [:]
+-            for (k, v) in hubertWeights {
+-                var newKey = k
+-                
+-                // Remap encoder.layers.X to encoder.lX (Swift model uses l0, l1, etc.)
+-                if newKey.hasPrefix("encoder.layers.") {
+-                    let parts = newKey.components(separatedBy: ".")
+-                    if parts.count >= 3, let idx = Int(parts[2]) {
+-                        newKey = "encoder.l\(idx)." + parts.dropFirst(3).joined(separator: ".")
+-                    }
+-                }
+-                
+-                // Remap feature_extractor.conv_layers.X to feature_extractor.lX
+-                if newKey.hasPrefix("feature_extractor.conv_layers.") {
+-                    let parts = newKey.components(separatedBy: ".")
+-                    if parts.count >= 3, let idx = Int(parts[2]) {
+-                        newKey = "feature_extractor.l\(idx)." + parts.dropFirst(3).joined(separator: ".")
+-                    }
+-                }
+-                
+-                newParams[newKey] = v
+-            }
+-            
+-            // Fix HuBERT PosConv Weight Norm
+-            let gKey = "encoder.pos_conv_embed.conv.weight_g"
+-            let vKey = "encoder.pos_conv_embed.conv.weight_v"
+-            let outKey = "encoder.pos_conv_embed.conv.weight"
+-            
+-            if let weight_g_raw = newParams[gKey], let weight_v_raw = newParams[vKey] {
+-                 // PyTorch weight_v: (Out, In/Groups, Kernel) e.g. (768, 48, 128)
+-                 // PyTorch weight_g: (1, 1, Kernel) e.g. (1, 1, 128) [Weight Norm dim=2]
+-                 
+-                 // Structurally transpose to MLX Conv1d layout (Out, Kernel, In/Groups)
+-                 let weight_v = weight_v_raw.transposed(axes: [0, 2, 1]) // (768, 128, 48)
+-                 let weight_g = weight_g_raw.transposed(axes: [0, 2, 1]) // (1, 128, 1)
+-                 
+-                 // Norm calculation (PyTorch dim=2 -> MLX axes [0, 2])
+-                 let v_sqr = weight_v * weight_v
+-                 let v_sum = v_sqr.sum(axes: [0, 2], keepDims: true) // Result (1, 128, 1)
+-                 let v_norm = sqrt(v_sum + 1e-12)
+-                 let weight_normalized = weight_v / v_norm
+-                 
+-                 // Fuse
+-                 let weight_fused = weight_g * weight_normalized
+-                 
+-                 newParams[outKey] = weight_fused
+-                 newParams.removeValue(forKey: gKey)
+-                 newParams.removeValue(forKey: vKey)
+-                 log("RVCInference: Fused HuBERT PosConv weights (transposed, dim=2)")
+-            }
+-            log("RVCInference: Loaded \(newParams.count) HuBERT weights")
+-            log("RVCInference: HuBERT sample keys: \(Array(newParams.keys.prefix(5)))")
+-            self.hubertModel?.update(parameters: ModuleParameters.unflattened(newParams))
+-            
++            let contentVec = HubertModel(config: HubertConfig())
++            try contentVec.loadContentVecWeights(hubertWeights)
++            self.hubertModel = contentVec
++            log("RVCInference: ContentVec tensors verified; encoder in evaluation mode.")
++
+             // 2. Load Synthesizer (TextEncoder + Flow + Generator)
+             log("RVCInference: Loading Synthesizer from \(modelURL.lastPathComponent)")
+             let modelWeights: [String: MLXArray]
+@@ -697,6 +647,19 @@ import MLXNN
+             }
+         }
+         
++        private func pitchExtractor() -> DSPPitchExtractor {
++            if let dspPitch { return dspPitch }
++            let extractor = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
++            dspPitch = extractor
++            return extractor
++        }
++
++        private func estimateRMVPEOrDIO(_ audio: MLXArray) -> MLXArray {
++            if let rmvpe { return rmvpe.infer(audio: audio, thred: 0.03) }
++            log("RMVPE weights unavailable; tracking pitch with DIO.")
++            return pitchExtractor().dio(audio: audio, f0Min: 50, f0Max: 1100)
++        }
++
+         private func inferChunk(
+             chunk: MLXArray,
+             pitchShift: Int,
+@@ -719,8 +682,13 @@ import MLXNN
+             guard let hubertModel = hubertModel else {
+                 throw NSError(domain: "RVCInference", code: 1, userInfo: [NSLocalizedDescriptionKey: "Hubert model missing"])
+             }
+-            let hubertFeatures = hubertModel(audioInput) // [1, Frames, 768]
+-            MLX.eval(hubertFeatures)
++            let hubertFeatures = try MLX.withError { errors in
++                let features = hubertModel(audioInput)
++                try errors.check()
++                MLX.eval(features)
++                try errors.check()
++                return features
++            }
+             MLX.Memory.clearCache()  // MEMORY FIX: Clear after HuBERT
+             log("DEBUG: HuBERT output shape: \(hubertFeatures.shape)")
+             
+@@ -733,78 +701,23 @@ import MLXNN
+ 
+             // 2. F0 Estimation (16kHz -> 100fps)
+             // Dispatch to appropriate F0 method
+-            var f0: MLXArray
++            let f0: MLXArray
+             switch f0Method.lowercased() {
+-            case "crepe", "crepe-full":
+-                if let crepe = crepe {
+-                    f0 = crepe.getF0(audio: chunk, f0Min: 50.0, f0Max: 1100.0, threshold: 0.1)
+-                    log("DEBUG: CREPE F0 shape: \(f0.shape)")
++            case "crepe", "crepe-full", "crepe-tiny":
++                if let crepe {
++                    f0 = crepe.getF0(audio: chunk, f0Min: 50, f0Max: 1100, threshold: 0.1)
+                 } else {
+-                    // Fallback to RMVPE if CREPE not loaded
+-                    log("WARN: CREPE not loaded, falling back to RMVPE")
+-                    if let rmvpe = rmvpe {
+-                        f0 = rmvpe.infer(audio: chunk, thred: 0.03)
+-                    } else {
+-                        let frames = hubertFeatures.shape[1] * 2
+-                        f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
+-                    }
+-                }
+-
+-            case "crepe-tiny":
+-                // CREPE tiny variant (same interface, just different weights)
+-                if let crepe = crepe {
+-                    f0 = crepe.getF0(audio: chunk, f0Min: 50.0, f0Max: 1100.0, threshold: 0.1)
+-                    log("DEBUG: CREPE-tiny F0 shape: \(f0.shape)")
+-                } else {
+-                    log("WARN: CREPE-tiny not loaded, falling back to RMVPE")
+-                    if let rmvpe = rmvpe {
+-                        f0 = rmvpe.infer(audio: chunk, thred: 0.03)
+-                    } else {
+-                        let frames = hubertFeatures.shape[1] * 2
+-                        f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
+-                    }
++                    log("CREPE weights unavailable; using RMVPE or DIO.")
++                    f0 = estimateRMVPEOrDIO(chunk)
+                 }
+-
+-            case "rmvpe":
+-                if let rmvpe = rmvpe {
+-                    f0 = rmvpe.infer(audio: chunk, thred: 0.03)
+-                } else {
+-                    log("WARN: RMVPE not loaded, using fallback F0")
+-                    let frames = hubertFeatures.shape[1] * 2
+-                    f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
+-                }
+-
+             case "dio":
+-                // Initialize DSP extractor if needed
+-                if dspPitch == nil {
+-                    dspPitch = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
+-                }
+-                f0 = dspPitch!.dio(audio: chunk, f0Min: 50.0, f0Max: 1100.0)
+-                log("DEBUG: DIO F0 shape: \(f0.shape)")
+-
++                f0 = pitchExtractor().dio(audio: chunk, f0Min: 50, f0Max: 1100)
+             case "pm":
+-                if dspPitch == nil {
+-                    dspPitch = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
+-                }
+-                f0 = dspPitch!.pm(audio: chunk, f0Min: 50.0, f0Max: 1100.0)
+-                log("DEBUG: PM F0 shape: \(f0.shape)")
+-
++                f0 = pitchExtractor().pm(audio: chunk, f0Min: 50, f0Max: 1100)
+             case "harvest":
+-                if dspPitch == nil {
+-                    dspPitch = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
+-                }
+-                f0 = dspPitch!.harvest(audio: chunk, f0Min: 50.0, f0Max: 1100.0)
+-                log("DEBUG: HARVEST F0 shape: \(f0.shape)")
+-
++                f0 = pitchExtractor().harvest(audio: chunk, f0Min: 50, f0Max: 1100)
+             default:
+-                // Unknown method - use RMVPE
+-                log("WARN: Unknown F0 method '\(f0Method)', using RMVPE")
+-                if let rmvpe = rmvpe {
+-                    f0 = rmvpe.infer(audio: chunk, thred: 0.03)
+-                } else {
+-                    let frames = hubertFeatures.shape[1] * 2
+-                    f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
+-                }
++                f0 = estimateRMVPEOrDIO(chunk)
+             }
+             MLX.eval(f0)
+             MLX.Memory.clearCache()  // MEMORY FIX: Clear after F0 estimation
+@@ -849,7 +762,7 @@ import MLXNN
+             pitch = MLX.where(f0Hz .<= f0_min, MLXArray(1.0), pitch) 
+             pitch = MLX.maximum(pitch, 1.0)
+             pitch = MLX.minimum(pitch, 255.0)
+-            let pitchBuckets = pitch.asType(Int32.self)
++            let pitchBuckets = MLX.round(pitch).asType(Int32.self)
+             
+             // 5. Sync lengths
+             let p_len_val = min(phone.shape[1], f0Hz.shape[1])
+diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
+new file mode 100644
+index 0000000..fc275c4
+--- /dev/null
++++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
+@@ -0,0 +1,38 @@
++import Foundation
++import MLX
++import XCTest
++@testable import RVCNativeFeature
++
++final class VoiceQualityTests: XCTestCase {
++    func testBundledContentVecUsesAllWeightsAndProducesStableFeatures() async throws {
++        let bundle = await MainActor.run { RVCInference.bundle }
++        try Device.withDefaultDevice(.cpu) {
++            let url = try XCTUnwrap(bundle.url(
++                forResource: "hubert_base", withExtension: "safetensors", subdirectory: "Assets"
++            ))
++            let model = HubertModel()
++            try model.loadContentVecWeights(MLX.loadArrays(url: url))
++            XCTAssertFalse(model.training)
++
++            let samples = (0..<6400).map { sin(Float($0) * 0.079) * 0.2 }
++            let input = MLXArray(samples, [1, samples.count])
++            let first = try MLX.withError {
++                let features = model(input)
++                MLX.eval(features)
++                return features
++            }
++            let second = try MLX.withError {
++                let features = model(input)
++                MLX.eval(features)
++                return features
++            }
++
++            XCTAssertEqual(first.ndim, 3)
++            XCTAssertEqual(first.shape.last, 768)
++            let values = first.asArray(Float.self)
++            XCTAssertFalse(values.isEmpty)
++            XCTAssertTrue(values.allSatisfy(\.isFinite))
++            XCTAssertEqual(values, second.asArray(Float.self))
++        }
++    }
++}
