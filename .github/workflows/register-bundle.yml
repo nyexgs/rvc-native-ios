@@ -1,0 +1,66 @@
+name: Register RVCNative bundle ID
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/register-bundle.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  register:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Register com.nyexgs.rvcnative with Apple
+        env:
+          ASC_CREDENTIALS: ${{ secrets.ASC_CREDENTIALS }}
+        run: |
+          python -m pip install --disable-pip-version-check 'PyJWT[crypto]==2.10.1'
+          python - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          import jwt
+
+          credentials = json.loads(os.environ["ASC_CREDENTIALS"])
+          now = int(time.time())
+          token = jwt.encode(
+              {"iss": credentials["issuer_id"], "iat": now, "exp": now + 300, "aud": "appstoreconnect-v1"},
+              credentials["private_key"],
+              algorithm="ES256",
+              headers={"kid": credentials["key_id"]},
+          )
+          endpoint = "https://api.appstoreconnect.apple.com/v1/bundleIds"
+          identifier = "com.nyexgs.rvcnative"
+
+          def request(url, data=None):
+              headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+              body = None if data is None else json.dumps(data).encode()
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as exc:
+                  errors = json.load(exc).get("errors", [])
+                  summary = ", ".join(error.get("code", "") for error in errors)
+                  raise SystemExit(f"Apple API returned HTTP {exc.code}: {summary}") from None
+
+          query = urllib.parse.urlencode({"filter[identifier]": identifier})
+          existing = request(f"{endpoint}?{query}")["data"]
+          if not existing:
+              request(endpoint, {"data": {"type": "bundleIds", "attributes": {
+                  "identifier": identifier, "name": "RVCNative", "platform": "IOS",
+              }}})
+          verified = request(f"{endpoint}?{query}")["data"]
+          if not any(record["attributes"]["identifier"] == identifier for record in verified):
+              raise SystemExit("Apple did not return the registered RVCNative bundle ID")
+          print("Verified Apple bundle ID com.nyexgs.rvcnative")
+          PY
