@@ -94,21 +94,19 @@ jobs:
         working-directory: upstream/Demos/iOS/RVCNative
         env:
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_CREDENTIALS: ${{ secrets.ASC_CREDENTIALS }}
         shell: bash
         run: |
           set -euo pipefail
           : "${TEAM_ID:?Set APPLE_TEAM_ID in this repository}"
-          : "${ASC_KEY_ID:?Set ASC_KEY_ID in this repository}"
-          : "${ASC_ISSUER_ID:?Set ASC_ISSUER_ID in this repository}"
-          : "${ASC_PRIVATE_KEY:?Set ASC_PRIVATE_KEY in this repository}"
+          : "${ASC_CREDENTIALS:?Set ASC_CREDENTIALS in this repository}"
           umask 077
-          key="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          key="$RUNNER_TEMP/RVCNativeSigningKey.p8"
           trap 'rm -f "$key"' EXIT
-          printf '%s\n' "$ASC_PRIVATE_KEY" > "$key"
-          unset ASC_PRIVATE_KEY
+          ASC_KEY_ID=$(jq -er '.key_id' <<< "$ASC_CREDENTIALS")
+          ASC_ISSUER_ID=$(jq -er '.issuer_id' <<< "$ASC_CREDENTIALS")
+          jq -er '.private_key' <<< "$ASC_CREDENTIALS" > "$key"
+          unset ASC_CREDENTIALS
           auth_args=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
           archive="$RUNNER_TEMP/RVCNative.xcarchive"
           xcodebuild -workspace RVCNative.xcworkspace -scheme RVCNative \
