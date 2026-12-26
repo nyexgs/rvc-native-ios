@@ -1,0 +1,56 @@
+name: Compare PC ContentVec features
+on:
+  push:
+    branches: [testflight/verify-build-27]
+    paths: [.github/workflows/mmvc-contentvec-reference.yml]
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Measure the PC ONNX model on a generated voice-like signal
+        run: |
+          python -m pip -q install onnxruntime numpy
+          curl --fail --silent --show-error --location --retry 3 \
+            https://huggingface.co/wok000/weights_gpl/resolve/main/content-vec/contentvec-f.onnx \
+            --output "$RUNNER_TEMP/pc-contentvec.onnx"
+          python - "$RUNNER_TEMP/pc-contentvec.onnx" <<'PY'
+          import json
+          import sys
+          import numpy as np
+          import onnxruntime as ort
+
+          options = ort.SessionOptions()
+          options.intra_op_num_threads = 2
+          session = ort.InferenceSession(sys.argv[1], options, providers=["CPUExecutionProvider"])
+          print("MMVC_CONTENTVEC_INPUTS=" + repr([(i.name, i.shape, i.type) for i in session.get_inputs()]))
+          t = np.arange(12800, dtype=np.float32) / 16000
+          signal = 0.2 * np.sin(2 * np.pi * (165 * t + 75 * t * t)) + 0.07 * np.sin(2 * np.pi * (335 * t + 150 * t * t))
+          args = {}
+          for item in session.get_inputs():
+              rank = len(item.shape)
+              if item.type == "tensor(bool)":
+                  args[item.name] = np.zeros((1,) * (rank - 1) + (signal.size,), dtype=bool)
+              elif item.type in ("tensor(float)", "tensor(float16)") and rank in (1, 2, 3):
+                  dtype = np.float16 if item.type == "tensor(float16)" else np.float32
+                  args[item.name] = signal.astype(dtype).reshape((1,) * (rank - 1) + (-1,))
+              else:
+                  raise ValueError(f"Unexpected input {item.name}: {item.type} {item.shape}")
+          for desc, values in zip(session.get_outputs(), session.run(None, args)):
+              if values.ndim != 3:
+                  continue
+              matrix = values[0] if values.shape[-1] in (256, 768) else values[0].T
+              indices = [0, 1, 2, 9, 23, 45, 89, 123, 180, 233, 255]
+              if matrix.shape[-1] == 768:
+                  indices += [256, 288, 343, 400, 511, 600, 710, 767]
+              point = matrix[matrix.shape[0] // 2, indices]
+              print("MMVC_CONTENTVEC_REFERENCE=" + json.dumps({
+                  "name": desc.name, "shape": list(matrix.shape), "indices": indices,
+                  "values": [round(float(value), 5) for value in point],
+              }))
+          PY
