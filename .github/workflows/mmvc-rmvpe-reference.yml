@@ -1,0 +1,42 @@
+name: Measure MMVC RMVPE reference pitches
+on:
+  push:
+    branches: [testflight/verify-build-27]
+    paths: [.github/workflows/mmvc-rmvpe-reference.yml]
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Measure the PC ONNX model on generated tones
+        run: |
+          python -m pip -q install onnxruntime numpy
+          curl --fail --silent --show-error --location --retry 3 \
+            https://huggingface.co/wok000/weights_gpl/resolve/main/rmvpe/rmvpe_20231006.onnx \
+            --output "$RUNNER_TEMP/pc-rmvpe.onnx"
+          python - "$RUNNER_TEMP/pc-rmvpe.onnx" <<'PY'
+          import json
+          import sys
+          import numpy as np
+          import onnxruntime as ort
+
+          session = ort.InferenceSession(sys.argv[1], providers=["CPUExecutionProvider"])
+          result = {}
+          for frequency in (0, 190, 300):
+              phase = 2 * np.pi * frequency * np.arange(12800, dtype=np.float32) / 16000
+              signal = 0.25 * np.sin(phase) + 0.1 * np.sin(2 * phase) + 0.05 * np.sin(3 * phase)
+              prediction = session.run(["pitchf"], {
+                  "waveform": signal.astype(np.float32)[None, :],
+                  "threshold": np.array([0.3], dtype=np.float32),
+              })[0].reshape(-1)[15:65]
+              result[str(frequency)] = {
+                  "median": round(float(np.median(prediction)), 3),
+                  "voiced": int(np.count_nonzero(prediction)),
+              }
+          print("MMVC_RMVPE_REFERENCE=" + json.dumps(result))
+          PY
