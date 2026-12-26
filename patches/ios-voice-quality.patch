@@ -1644,10 +1644,10 @@ index 1323967..4f374f1 100644
          // Flow reverse pass
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 new file mode 100644
-index 0000000..2961769
+index 0000000..e611153
 --- /dev/null
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,347 @@
 +import AVFoundation
 +import Foundation
 +import MLX
@@ -1885,6 +1885,40 @@ index 0000000..2961769
 +        }
 +    }
 +
++
++    func testBundledContentVecMatchesPCV2Frame() async throws {
++        let bundle = await MainActor.run { RVCInference.bundle }
++        try Device.withDefaultDevice(.cpu) {
++            let url = try XCTUnwrap(bundle.url(
++                forResource: "hubert_base", withExtension: "safetensors", subdirectory: "Assets"
++            ))
++            let model = HubertModel()
++            try model.loadContentVecWeights(MLX.loadArrays(url: url))
++            let signal = (0..<12_800).map { index -> Float in
++                let time = Float(index) / 16_000
++                let first = 2 * Float.pi * (165 * time + 75 * time * time)
++                let second = 2 * Float.pi * (335 * time + 150 * time * time)
++                return 0.2 * sin(first) + 0.07 * sin(second)
++            }
++            let (shape, features) = try MLX.withError {
++                let output = model(MLXArray(signal, [1, signal.count]))
++                MLX.eval(output)
++                return (output.shape, output.asArray(Float.self))
++            }
++            guard shape == [1, 39, 768] else {
++                return XCTFail("Expected the same frame shape as PC. Got \(shape).")
++            }
++            let indices = [0,1,2,9,23,45,89,123,180,233,255,256,288,343,400,511,600,710,767]
++            let expected: [Float] = [0.04706,0.04252,-0.51448,0.13743,0.5797,-0.28774,0.18421,-0.05432,-0.2373,0.19458,-0.21584,0.04279,-0.23475,0.17495,-0.05136,0.17205,0.03934,0.21288,-0.11087]
++            let actual = indices.map { features[19 * 768 + $0] }
++            let dot = zip(actual, expected).reduce(Float(0)) { $0 + $1.0 * $1.1 }
++            let scales = sqrt(actual.reduce(Float(0)) { $0 + $1 * $1 }) *
++                sqrt(expected.reduce(Float(0)) { $0 + $1 * $1 })
++            let similarity = dot / scales
++            print("PC ContentVec v2 cosine similarity: \(similarity), Swift frame: \(actual)")
++            XCTAssertGreaterThan(similarity, 0.97)
++        }
++    }
 +
 +    func testBundledRMVPETracksPCReferencePitches() async throws {
 +        let bundle = await MainActor.run { RVCInference.bundle }
