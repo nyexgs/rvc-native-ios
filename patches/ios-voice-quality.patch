@@ -1644,7 +1644,7 @@ index 1323967..4f374f1 100644
          // Flow reverse pass
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 new file mode 100644
-index 0000000..150b7ce
+index 0000000..2961769
 --- /dev/null
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 @@ -0,0 +1,313 @@
@@ -1918,8 +1918,8 @@ index 0000000..150b7ce
 +    }
 +
 +    func testConversionProducesAComplete48kHzWAVAcrossAChunkBoundary() async throws {
-+        try await Task { @MainActor in
-+            try await Device.withDefaultDevice(.cpu) {
++        try await Device.withDefaultDevice(.cpu) {
++            try await Task { @MainActor in
 +                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 +                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 +                defer { try? FileManager.default.removeItem(at: folder) }
@@ -1956,8 +1956,8 @@ index 0000000..150b7ce
 +                let tail = try processor.readMono(result, range: (frames * 3 - 1024)..<(frames * 3))
 +                XCTAssertTrue(tail.allSatisfy(\.isFinite))
 +                XCTAssertTrue(tail.contains { abs($0) > 0.0001 })
-+            }
-+        }.value
++            }.value
++        }
 +    }
 +
 +}
