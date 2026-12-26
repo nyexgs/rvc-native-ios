@@ -129,12 +129,21 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Restore bundled RVC model cache
+        uses: actions/cache/restore@v4
+        id: voice-models
+        with:
+          path: |
+            upstream/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/Assets/hubert_base.safetensors
+            upstream/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/Assets/rmvpe.safetensors
+          key: ${{ runner.os }}-${{ runner.arch }}-rvc-models-v1-${{ hashFiles('upstream/tools/convert_models_for_ios.py') }}
       - name: Convert ContentVec and RMVPE resources
+        if: steps.voice-models.outputs.cache-hit != 'true'
         working-directory: upstream
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install 'torch==2.8.0' 'mlx==0.30.4' numpy pillow
+          python -m pip install 'torch==2.8.0' 'mlx==0.30.4' numpy
           weights="$RUNNER_TEMP/rvc-core"
           mkdir -p "$weights"
           curl --fail --silent --show-error --retry 3 --location \
@@ -148,7 +157,6 @@ jobs:
           from pathlib import Path
 
           import mlx.core as mx
-          from PIL import Image, ImageDraw
           from tools.convert_models_for_ios import convert_hubert_model, convert_rmvpe_model
 
           weights = Path(sys.argv[1])
@@ -162,6 +170,27 @@ jobs:
               if file is None or len(mx.load(str(file))) < 100:
                   raise RuntimeError(f"Missing or incomplete model weights: {file}")
               print(f"Verified {file.name}: {file.stat().st_size:,} bytes")
+          PY
+      - name: Save bundled RVC models
+        if: steps.voice-models.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            upstream/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/Assets/hubert_base.safetensors
+            upstream/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/Assets/rmvpe.safetensors
+          key: ${{ steps.voice-models.outputs.cache-primary-key }}
+      - name: Prepare the app icon if needed
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          icon=Demos/iOS/RVCNative/RVCNative/Assets.xcassets/AppIcon.appiconset/Icon.png
+          if [[ -f "$icon" ]]; then exit 0; fi
+          python -m pip install pillow
+          python - <<'PY'
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
           icon_path = Path("Demos/iOS/RVCNative/RVCNative/Assets.xcassets/AppIcon.appiconset/Icon.png")
           if not icon_path.exists():
               icon = Image.new("RGB", (1024, 1024), "#15253B")
@@ -186,7 +215,7 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_internal }}
         working-directory: upstream/Demos/iOS/RVCNative
         run: |
-          xcodebuild -workspace RVCNative.xcworkspace -scheme RVCNative \
+          xcodebuild -quiet -workspace RVCNative.xcworkspace -scheme RVCNative \
             -configuration Release -destination 'generic/platform=iOS' \
             PRODUCT_BUNDLE_IDENTIFIER=com.nyexgs.rvcnative CODE_SIGNING_ALLOWED=NO build
       - name: Archive, upload, and distribute to internal TestFlight
@@ -209,7 +238,7 @@ jobs:
           unset ASC_CREDENTIALS
           auth_args=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
           archive="$RUNNER_TEMP/RVCNative.xcarchive"
-          xcodebuild -workspace RVCNative.xcworkspace -scheme RVCNative \
+          xcodebuild -quiet -workspace RVCNative.xcworkspace -scheme RVCNative \
             -configuration Release -destination 'generic/platform=iOS' -archivePath "$archive" \
             DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER=com.nyexgs.rvcnative \
             MARKETING_VERSION=1.1 CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" "${auth_args[@]}" archive
