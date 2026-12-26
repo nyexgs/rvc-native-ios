@@ -1,22 +1,24 @@
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-index e5a4b34..78cafe5 100644
+index e5a4b34..2a46424 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/AudioProcessor.swift
-@@ -7,66 +7,112 @@ import MLXNN
+@@ -7,66 +7,120 @@ import MLXNN
  final class AudioProcessor: @unchecked Sendable {
      static let shared = AudioProcessor()
      
 -    // Load audio file to MLXArray (1D float32)
 -    func loadAudio(url: URL, targetSampleRate: Double = 16000) throws -> (MLXArray, Double) {
 -        print("[AudioProcessor] Loading: \(url.path)")
-+    private final class FileInput: @unchecked Sendable {
++    final class FileInput: @unchecked Sendable {
 +        let file: AVAudioFile
 +        let buffer: AVAudioPCMBuffer
++        private let totalFrames: AVAudioFramePosition
 +        var error: Error?
 +        private var reachedEnd = false
 +
 +        init(file: AVAudioFile) throws {
 +            self.file = file
++            totalFrames = file.length
 +            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 8192) else {
 +                throw MLXError.caught("오디오 입력 버퍼를 만들 수 없어요.")
 +            }
@@ -25,9 +27,15 @@ index e5a4b34..78cafe5 100644
 +
 +        func read(packets: AVAudioPacketCount) -> AVAudioPCMBuffer? {
 +            guard error == nil, !reachedEnd else { return nil }
++            let remaining = totalFrames - file.framePosition
++            guard remaining > 0 else {
++                reachedEnd = true
++                return nil
++            }
++            let requested = AVAudioFrameCount(min(remaining, Int64(min(buffer.frameCapacity, max(1, packets)))))
 +            buffer.frameLength = 0
 +            do {
-+                try file.read(into: buffer, frameCount: min(buffer.frameCapacity, max(1, packets)))
++                try file.read(into: buffer, frameCount: requested)
 +                reachedEnd = buffer.frameLength == 0
 +                return reachedEnd ? nil : buffer
 +            } catch let error as NSError where error.domain == NSOSStatusErrorDomain
@@ -166,7 +174,7 @@ index e5a4b34..78cafe5 100644
              AVFormatIDKey: kAudioFormatLinearPCM,
              AVSampleRateKey: sampleRate,
              AVNumberOfChannelsKey: 1,
-@@ -75,63 +121,23 @@ final class AudioProcessor: @unchecked Sendable {
+@@ -75,63 +129,23 @@ final class AudioProcessor: @unchecked Sendable {
              AVLinearPCMIsBigEndianKey: false,
              AVLinearPCMIsNonInterleaved: false
          ]
@@ -829,7 +837,7 @@ index 0000000..38e24fa
 +    }
 +}
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
-index 9235536..9c2febe 100644
+index 9235536..0316284 100644
 --- a/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Sources/RVCNativeFeature/RVC/RVCInference.swift
 @@ -1,5 +1,6 @@
@@ -961,7 +969,7 @@ index 9235536..9c2febe 100644
              self.synthesizer?.update(parameters: ModuleParameters.unflattened(synthParams))
              self.synthesizer?.train(false)  // CRITICAL: Set to eval mode (disables Dropout, uses BatchNorm running stats)
              log("RVCInference: Successfully loaded Synthesizer with \(synthParams.count) weight keys")
-@@ -610,220 +577,161 @@ import MLXNN
+@@ -610,220 +577,172 @@ import MLXNN
              indexRate: Float = 0.75,       // Feature retrieval blend
              volumeEnvelope: Float = 1.0
          ) async {
@@ -971,6 +979,7 @@ index 9235536..9c2febe 100644
              lastInferenceError = nil
 +            let work = outputURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
 +            let temporaryWAV = work.appendingPathComponent("converted.wav")
++            var stage = "작업 폴더 준비"
              do {
 -                DispatchQueue.main.async { self.status = "Loading Audio..." }
 -                
@@ -1023,6 +1032,7 @@ index 9235536..9c2febe 100644
 -                    throw MLXError.caught("The synthesizer returned invalid audio dimensions: \(outputPadded.shape).")
 +                try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
 +                defer { try? FileManager.default.removeItem(at: work) }
++                stage = "원본 오디오 열기·읽기"
 +                status = "오디오 읽는 중"
 +                let processor = AudioProcessor.shared
 +                let input = try processor.prepareMonoInput(url: audioURL, scratchURL: work.appendingPathComponent("input.caf"))
@@ -1030,6 +1040,7 @@ index 9235536..9c2febe 100644
 +                guard plan.chunkCount > 0 else { throw MLXError.caught("변환할 오디오가 비어 있어요.") }
 +
 +                do {
++                    stage = "결과 WAV 열기"
 +                    let output = try processor.openWAV(url: temporaryWAV, sampleRate: Double(modelSampleRate))
 +                    var pending: [Float] = []
 +                    for index in 0..<plan.chunkCount {
@@ -1038,17 +1049,21 @@ index 9235536..9c2febe 100644
 +                        await Task.yield()
 +
 +                        let chunk = plan.chunk(at: index)
++                        stage = "원본 오디오 구간 읽기 (\(index + 1)/\(plan.chunkCount))"
 +                        let source = try processor.readMono(input, range: chunk.source)
++                        stage = "음성 변환 (\(index + 1)/\(plan.chunkCount))"
 +                        var converted = try renderChunk(
 +                            chunk, source: source, pitchShift: pitchShift,
 +                            f0Method: f0Method, indexRate: indexRate, gain: volumeEnvelope
 +                        )
 +                        RVCChunkPlan.crossfade(&converted, with: pending)
 +                        let flushEnd = converted.count - chunk.outputOverlap
++                        stage = "결과 WAV 쓰기 (\(index + 1)/\(plan.chunkCount))"
 +                        try processor.append(converted[..<flushEnd], to: output)
 +                        pending = Array(converted[flushEnd...])
 +                        MLX.Memory.clearCache()
 +                    }
++                    stage = "결과 WAV 마무리"
 +                    try processor.append(pending[...], to: output)
 +                    guard output.framePosition == Int64(plan.outputLength) else {
 +                        throw MLXError.caught("변환된 오디오 길이를 확인할 수 없어요.")
@@ -1061,40 +1076,31 @@ index 9235536..9c2febe 100644
 -                var finalOutput: MLXArray
 -                if coreEnd > coreStart {
 -                    finalOutput = outputPadded[0..., coreStart..<coreEnd, 0...].squeezed(axes: [0, 2])
++                stage = "결과 파일 저장"
 +                if FileManager.default.fileExists(atPath: outputURL.path) {
 +                    _ = try FileManager.default.replaceItemAt(outputURL, withItemAt: temporaryWAV)
                  } else {
 -                    // Fallback if output is too short
 -                    finalOutput = outputPadded.squeezed(axes: [0, 2])
--                }
++                    try FileManager.default.moveItem(at: temporaryWAV, to: outputURL)
+                 }
 -                
 -                MLX.eval(finalOutput)
--
++                status = "Done!"
++            } catch {
++                let systemError = error as NSError
++                let code = "\(systemError.domain) \(systemError.code)"
++                let message = "\(stage) 실패\n\(error.localizedDescription) [\(code)]"
++                lastInferenceError = message
++                status = message
++                log(message)
++            }
++        }
+ 
 -                // Apply volume envelope scaling
 -                if volumeEnvelope != 1.0 {
 -                    finalOutput = finalOutput * volumeEnvelope
 -                    MLX.eval(finalOutput)
-+                    try FileManager.default.moveItem(at: temporaryWAV, to: outputURL)
-                 }
--
--                let outputSampleRate: Double = Double(self.modelSampleRate)
--
--                log("RVCInference: Saving \(finalOutput.size) samples to \(outputURL.path)")
--                try AudioProcessor.shared.saveAudio(array: finalOutput, url: outputURL, sampleRate: outputSampleRate)
--                
--                log("RVCInference: Done!")
--                DispatchQueue.main.async { self.status = "Done!" }
--                
-+                status = "Done!"
-             } catch {
-                 lastInferenceError = error.localizedDescription
-+                status = "Error: \(error.localizedDescription)"
-                 log("RVCInference Error: \(error)")
--                DispatchQueue.main.async { self.status = "Error: \(error.localizedDescription)" }
-             }
-         }
--        
-+
 +        private func renderChunk(
 +            _ chunk: RVCChunkPlan.Chunk, source: [Float], pitchShift: Int,
 +            f0Method: String, indexRate: Float, gain: Float
@@ -1116,22 +1122,35 @@ index 9235536..9c2febe 100644
 +                        throw MLXError.caught("변환된 오디오에 잘못된 값이 있어요.")
 +                    }
 +                    return samples
-+                }
+                 }
 +            }
 +        }
-+
+ 
+-                let outputSampleRate: Double = Double(self.modelSampleRate)
 +        private func pitchExtractor() -> DSPPitchExtractor {
 +            if let dspPitch { return dspPitch }
 +            let extractor = DSPPitchExtractor(sampleRate: 16000, hopSize: 160)
 +            dspPitch = extractor
 +            return extractor
 +        }
-+
+ 
+-                log("RVCInference: Saving \(finalOutput.size) samples to \(outputURL.path)")
+-                try AudioProcessor.shared.saveAudio(array: finalOutput, url: outputURL, sampleRate: outputSampleRate)
+-                
+-                log("RVCInference: Done!")
+-                DispatchQueue.main.async { self.status = "Done!" }
+-                
+-            } catch {
+-                lastInferenceError = error.localizedDescription
+-                log("RVCInference Error: \(error)")
+-                DispatchQueue.main.async { self.status = "Error: \(error.localizedDescription)" }
+-            }
 +        private func estimateRMVPEOrDIO(_ audio: MLXArray) -> MLXArray {
 +            if let rmvpe { return rmvpe.infer(audio: audio, thred: 0.03) }
 +            log("RMVPE weights unavailable; tracking pitch with DIO.")
 +            return pitchExtractor().dio(audio: audio, f0Min: 50, f0Max: 1100)
-+        }
+         }
+-        
 +
          private func inferChunk(
              chunk: MLXArray,
@@ -1188,21 +1207,6 @@ index 9235536..9c2febe 100644
 -                    log("WARN: CREPE not loaded, falling back to RMVPE")
 -                    if let rmvpe = rmvpe {
 -                        f0 = rmvpe.infer(audio: chunk, thred: 0.03)
--                    } else {
--                        let frames = hubertFeatures.shape[1] * 2
--                        f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
--                    }
--                }
--
--            case "crepe-tiny":
--                // CREPE tiny variant (same interface, just different weights)
--                if let crepe = crepe {
--                    f0 = crepe.getF0(audio: chunk, f0Min: 50.0, f0Max: 1100.0, threshold: 0.1)
--                    log("DEBUG: CREPE-tiny F0 shape: \(f0.shape)")
--                } else {
--                    log("WARN: CREPE-tiny not loaded, falling back to RMVPE")
--                    if let rmvpe = rmvpe {
--                        f0 = rmvpe.infer(audio: chunk, thred: 0.03)
 +            let f0 = try MLX.withError { errors in
 +                let pitch: MLXArray
 +                switch f0Method.lowercased() {
@@ -1215,6 +1219,21 @@ index 9235536..9c2febe 100644
 +                        log("CREPE weights unavailable; using RMVPE or DIO.")
 +                        pitch = estimateRMVPEOrDIO(chunk)
                      }
+-                }
+-
+-            case "crepe-tiny":
+-                // CREPE tiny variant (same interface, just different weights)
+-                if let crepe = crepe {
+-                    f0 = crepe.getF0(audio: chunk, f0Min: 50.0, f0Max: 1100.0, threshold: 0.1)
+-                    log("DEBUG: CREPE-tiny F0 shape: \(f0.shape)")
+-                } else {
+-                    log("WARN: CREPE-tiny not loaded, falling back to RMVPE")
+-                    if let rmvpe = rmvpe {
+-                        f0 = rmvpe.infer(audio: chunk, thred: 0.03)
+-                    } else {
+-                        let frames = hubertFeatures.shape[1] * 2
+-                        f0 = MLX.full([1, frames, 1], values: MLXArray(200.0))
+-                    }
 -                }
 -
 -            case "rmvpe":
@@ -1303,7 +1322,7 @@ index 9235536..9c2febe 100644
              }
  
              // 4. Coarse Pitch calculation (Hz -> Bucket 1-255)
-@@ -849,7 +757,7 @@ import MLXNN
+@@ -849,7 +768,7 @@ import MLXNN
              pitch = MLX.where(f0Hz .<= f0_min, MLXArray(1.0), pitch) 
              pitch = MLX.maximum(pitch, 1.0)
              pitch = MLX.minimum(pitch, 255.0)
@@ -1312,7 +1331,7 @@ index 9235536..9c2febe 100644
              
              // 5. Sync lengths
              let p_len_val = min(phone.shape[1], f0Hz.shape[1])
-@@ -858,35 +766,13 @@ import MLXNN
+@@ -858,35 +777,13 @@ import MLXNN
              }
              phone = phone[0..., 0..<p_len_val, 0...]
              let nsff0 = f0Hz[0..., 0..<p_len_val].expandedDimensions(axis: 2)
@@ -1352,7 +1371,7 @@ index 9235536..9c2febe 100644
              // 6. Synthesizer Inference
              guard let synthesizer = synthesizer else {
                  throw NSError(domain: "RVCInference", code: 1, userInfo: [NSLocalizedDescriptionKey: "Synthesizer missing"])
-@@ -1000,44 +886,4 @@ import MLXNN
+@@ -1000,44 +897,4 @@ import MLXNN
              return MLXArray(resultFloat)
          }
          
@@ -1497,10 +1516,10 @@ index 1323967..4f374f1 100644
          // Flow reverse pass
 diff --git a/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
 new file mode 100644
-index 0000000..24412e6
+index 0000000..b4cef6e
 --- /dev/null
 +++ b/Demos/iOS/RVCNative/RVCNativePackage/Tests/RVCNativeFeatureTests/VoiceQualityTests.swift
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,238 @@
 +import AVFoundation
 +import Foundation
 +import MLX
@@ -1661,6 +1680,34 @@ index 0000000..24412e6
 +        XCTAssertEqual(tail.count, 10_001)
 +        XCTAssertEqual(Array(tail[5_001..<9_601]), overlap)
 +        XCTAssertGreaterThan(overlap.map(abs).max() ?? 0, 0.1)
++    }
++
++    func testFileInputReadsPartialLastBlockAndReportsEOF() throws {
++        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
++        defer { try? FileManager.default.removeItem(at: path) }
++
++        let processor = AudioProcessor.shared
++        do {
++            let file = try processor.openWAV(url: path, sampleRate: 16_000)
++            let samples = Array(repeating: Float(0.2), count: 8_193)
++            try processor.append(samples[...], to: file)
++        }
++        let file = try AVAudioFile(forReading: path)
++        let input = try AudioProcessor.FileInput(file: file)
++        XCTAssertEqual(input.read(packets: 8_192)?.frameLength, 8_192)
++        XCTAssertEqual(input.read(packets: 8_192)?.frameLength, 1)
++        XCTAssertNil(input.read(packets: 8_192))
++        XCTAssertNil(input.error)
++    }
++
++    func testInvalidAudioReportsTheFailingStage() async {
++        let engine = await MainActor.run { RVCInference() }
++        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: folder) }
++        await engine.infer(audioURL: folder.appendingPathComponent("missing.wav"),
++                           outputURL: folder.appendingPathComponent("output.wav"))
++        let error = await engine.lastInferenceError
++        XCTAssertTrue(error?.contains("원본 오디오 열기·읽기 실패") == true)
 +    }
 +
 +    func testRMVPEUsesLearnedEdgeTapsAndDecodesPitchBins() throws {
